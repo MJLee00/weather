@@ -1,0 +1,155 @@
+import torch
+import torch.optim as optim
+import torch.nn.functional as F
+import numpy as np
+# --- 新增导入 ---
+import pickle
+import os
+# ----------------
+
+from src.networks import Actor, Critic
+from src.replay_buffer import ReplayBuffer
+from src.config import *
+
+
+class DDPGAgent:
+    """DDPG智能体，与环境交互并从经验中学习"""
+
+    def __init__(self):
+        # 初始化Actor和Critic网络及其目标网络
+        self.actor = Actor().to(DEVICE)
+        self.actor_target = Actor().to(DEVICE)
+        self.actor_target.load_state_dict(self.actor.state_dict())
+        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=ACTOR_LR)
+
+        self.critic = Critic().to(DEVICE)
+        self.critic_target = Critic().to(DEVICE)
+        self.critic_target.load_state_dict(self.critic.state_dict())
+        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=CRITIC_LR)
+
+        self.replay_buffer = ReplayBuffer(BUFFER_SIZE, BATCH_SIZE)
+        
+        # --- 新增：定义样本保存文件路径 ---
+        self.data_file = "collected_experience.pkl"
+        # --------------------------------
+
+    def select_action(self, state, add_noise=True):
+        """根据当前策略选择动作"""
+        weather_data, model_mses = state['weather_data'], state['model_mses']
+        weather_data = weather_data.unsqueeze(0).to(DEVICE)
+        model_mses = torch.from_numpy(model_mses).float().unsqueeze(0).to(DEVICE)
+
+        self.actor.eval()
+        with torch.no_grad():
+            action = self.actor(weather_data, model_mses).cpu().data.numpy().flatten()
+        self.actor.train()
+
+        if add_noise:
+            noise = np.random.normal(0, EXPLORATION_NOISE, size=NUM_BASE_MODELS)
+            action = (action + noise).clip(0, 1)
+            # 重新归一化以确保和为1
+            action /= np.sum(action)
+
+        return action
+
+    def step(self, state, action, reward, next_state, done):
+        """将经验存入回放池，并在需要时进行学习，同时保存到磁盘"""
+        
+        # --- 1. 数据预处理 (保持不变) ---
+        weather_data, model_mses = state['weather_data'], state['model_mses']
+        weather_data = weather_data.unsqueeze(0).to(DEVICE)
+        model_mses = torch.from_numpy(model_mses).float().unsqueeze(0).to(DEVICE)
+
+        next_weather_data, next_model_mses = next_state['weather_data'], next_state['model_mses']
+        next_weather_data = next_weather_data.unsqueeze(0).to(DEVICE)
+        next_model_mses = torch.from_numpy(next_model_mses).float().unsqueeze(0).to(DEVICE)
+
+        # --- 2. 存入内存回放池 (保持不变) ---
+        self.replay_buffer.add(weather_data, model_mses, action, reward, next_weather_data, next_model_mses, done)
+
+        # --- 3. 新增：保存样本到Pickle文件 ---
+        self._save_experience_to_disk(state, action, reward, next_state, done)
+        
+        # --- 4. 学习逻辑 (保持不变) ---
+        if len(self.replay_buffer) > BATCH_SIZE:
+            self.update_model()
+
+    # --- 新增方法：保存经验到磁盘 ---
+    def _save_experience_to_disk(self, state, action, reward, next_state, done):
+        """
+        将单个经验元组序列化并追加保存到Pickle文件中。
+        注意：这里保存的是原始的 numpy array 和 Python 基础类型，而不是 GPU 张量。
+        """
+        
+        # 1. 提取数据。为了通用性，我们保存CPU上的numpy数据
+        # 注意：state 包含的是 tensor，我们需要转为 numpy
+        state_data = {
+            'weather_data': state['weather_data'].cpu().numpy(), # 假设传进来的是 tensor
+            'model_mses': state['model_mses'] # 假设这个是 numpy
+        }
+        
+        next_state_data = {
+            'weather_data': next_state['weather_data'].cpu().numpy(),
+            'model_mses': next_state['model_mses']
+        }
+        
+        # 动作、奖励、终止标志通常是 numpy 或 Python 原生类型
+        experience = {
+            'state': state_data,
+            'action': action,
+            'reward': reward,
+            'next_state': next_state_data,
+            'done': done
+        }
+
+        # 2. 以追加模式写入文件
+        # 注意：Pickle 在追加模式下，需要每次手动 dump 一个对象，读取时需要循环 load
+        if IS_COLLECT_OFFLINE_DATA:
+            mode = 'ab' if os.path.exists(self.data_file) else 'wb'
+            with open(self.data_file, mode) as f:
+                pickle.dump(experience, f)
+
+        # 可选：打印日志
+        # print(f"Saved experience to {self.data_file}")
+
+    # --- 其余方法保持不变 (update_model, _soft_update, save, load) ---
+    def update_model(self):
+        """从回放池中采样数据并更新网络"""
+        weather, mses, actions, rewards, next_weather, next_mses, dones = self.replay_buffer.sample()
+
+        # --- 更新Critic ---
+        with torch.no_grad():
+            next_actions = self.actor_target(next_weather, next_mses)
+            target_Q = self.critic_target(next_weather, next_mses, next_actions)
+            target_Q = rewards + (GAMMA * target_Q * (1 - dones))
+
+        current_Q = self.critic(weather, mses, actions)
+        critic_loss = F.mse_loss(current_Q, target_Q)
+
+        self.critic_optimizer.zero_grad()
+        critic_loss.backward()
+        self.critic_optimizer.step()
+
+        # --- 更新Actor ---
+        actor_loss = -self.critic(weather, mses, self.actor(weather, mses)).mean()
+
+        self.actor_optimizer.zero_grad()
+        actor_loss.backward()
+        self.actor_optimizer.step()
+
+        # --- 软更新目标网络 ---
+        self._soft_update(self.critic, self.critic_target, TAU)
+        self._soft_update(self.actor, self.actor_target, TAU)
+
+    def _soft_update(self, local_model, target_model, tau):
+        """软更新模型参数: θ_target = τ*θ_local + (1.0-τ)*θ_target"""
+        for target_param, local_param in zip(target_model.parameters(), local_model.parameters()):
+            target_param.data.copy_(tau * local_param.data + (1.0 - tau) * target_param.data)
+
+    def save(self, directory="./models", ROUND=0):
+        torch.save(self.actor.state_dict(), f'{directory}/actor_{str(ROUND)}.pth')
+        torch.save(self.critic.state_dict(), f'{directory}/critic_{str(ROUND)}.pth')
+
+    def load(self, directory="./models", ROUND=0):
+        self.actor.load_state_dict(torch.load(f'{directory}/actor_{str(ROUND)}.pth'))
+        self.critic.load_state_dict(torch.load(f'{directory}/critic_{str(ROUND)}.pth'))
