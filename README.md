@@ -8,37 +8,51 @@
 
 ```
 weather-main/
+├── 🚀 main_cached_2022_vis.py           # 主入口：2022年训练 + 可视化
+├── 🚀 main_cached_multi_var_vis.py      # 主入口：多变量版 + 可视化
+├── 🚀 main_cached_multi_var_vis_vphase2.py  # 主入口：多变量 Phase2
+├── 🚀 main_cached_single_var_vis.py     # 主入口：单变量版 + 可视化
+│
+├── 📂 scripts/                     # 脚本目录
+│   ├── main.py                     # 基础入口
+│   ├── main_cached.py              # 缓存版入口
+│   ├── main_cached_2022.py         # 2022年训练版本
+│   ├── main_cached_multi_var.py    # 多变量版本
+│   ├── main_cached_single_var.py   # 单变量版本
+│   ├── train/                      # 训练脚本
+│   │   ├── train_supervised_direct_loss.py      # 监督学习（直接Loss）
+│   │   ├── train_supervised_direct_loss_normalized.py  # 归一化版本
+│   │   └── train_supervised_multi_var.py        # 监督学习（mse倒数）
+│   ├── generate/                   # 缓存生成脚本
+│   │   ├── generate_cache.py       # 主缓存生成器
+│   │   ├── generate_cache_2015_test.py  # 2015年测试数据
+│   │   └── generate_cache_2020_test.py  # 2020年测试数据
+│   ├── eval/                       # 评估脚本
+│   │   ├── eval_single_var_models.py    # 单变量模型评估
+│   │   ├── evaluate_models_rmse.py      # 多模型对比评估
+│   │   ├── plot_eval_results.py         # 绘制评估结果
+│   │   └── compare_cached_single_var.py # 对比单变量模型
+│   ├── test/                       # 测试脚本
+│   │   ├── test_model.py           # 基础模型测试
+│   │   ├── test_model_no_gt.py     # 无真值测试
+│   │   ├── test_model_historical.py # 历史数据测试
+│   │   └── ...
+│   └── utils/                      # 工具脚本
+│       ├── load.py                 # 数据加载工具
+│       └── run_all_variables.sh    # 批量运行脚本
+│
 ├── 📂 src/                         # 核心源代码
-│   ├── config.py                   # 全局配置（变量、模型、超参数）
-│   ├── agent.py                    # DDPG Agent（多变量共享权重）
-│   ├── agent_single_var.py         # DDPG Agent（单变量独立权重）
-│   ├── agent_multi_var.py          # DDPG Agent（多变量独立权重）
-│   ├── networks.py                 # Actor-Critic 网络（4权重）
-│   ├── networks_single_var.py      # 单变量网络
-│   ├── networks_multi_var.py       # 多变量网络（16权重）
-│   ├── environment.py              # 在线环境（实时调用模型推理）
-│   ├── environment_cached.py       # 缓存环境（使用预计算的缓存数据）
-│   ├── environment_cached_vis.py   # 带可视化的缓存环境
-│   ├── environment_cached_single_var.py  # 单变量缓存环境
-│   ├── environment_cached_multi_var.py   # 多变量缓存环境
-│   ├── replay_buffer.py            # 经验回放缓冲区
-│   └── training/                   # 训练脚本模块
+│   ├── config.py                   # 全局配置
+│   ├── agent*.py                   # DDPG Agent 实现
+│   ├── networks*.py                # 神经网络定义
+│   ├── environment*.py             # 环境实现
+│   ├── replay_buffer*.py           # 经验回放
+│   └── training/                   # 训练模块
 │
 ├── 📂 earth2studio/                # NVIDIA Earth2Studio 扩展
-│   ├── data/                       # 数据源接口
-│   ├── models/                     # 天气模型封装
-│   ├── io/                         # IO 后端
-│   └── ...
-│
-├── 📂 weather_cache/               # 天气数据缓存目录
-├── 📂 predictions_cache/           # 模型预测缓存目录
-├── 📂 output_all/                  # 所有输出结果
-│
-├── 🚀 主入口文件 (main_*.py)
-├── 📚 训练脚本 (train_*.py)  
-├── 📊 评估脚本 (eval_*.py)
-├── 🔧 缓存生成脚本 (generate_*.py)
-└── 🧪 测试脚本 (test_*.py)
+├── 📂 weather_cache/               # 天气数据缓存（gitignore）
+├── 📂 predictions_cache/           # 模型预测缓存（gitignore）
+└── 📂 output_all/                  # 输出结果（gitignore）
 ```
 
 ---
@@ -84,21 +98,20 @@ weather-main/
 #### 使用示例
 
 ```bash
-# 基础缓存版训练（推荐）
-python main_cached.py
-
-# 2022年全年训练（需要先生成缓存）
-python main_cached_2022.py
-
-# 带可视化的训练
+# 带可视化的训练（推荐，主目录入口）
 python main_cached_2022_vis.py --max-steps 7 --output-dir ./output/my_exp
 
-# 单变量训练（指定变量）
-python main_cached_single_var.py --variable t850
-python main_cached_single_var.py -v z500
+# 单变量可视化训练
+python main_cached_single_var_vis.py --variable t850
 
-# 多变量联合训练
-python main_cached_multi_var.py
+# 多变量可视化训练
+python main_cached_multi_var_vis.py
+
+# 基础版本（在 scripts/ 目录下）
+python scripts/main_cached.py
+python scripts/main_cached_2022.py
+python scripts/main_cached_single_var.py -v z500
+python scripts/main_cached_multi_var.py
 ```
 
 ---
@@ -140,13 +153,13 @@ Loss: MSE(weighted_ensemble_prediction, ground_truth)
 
 ```bash
 # 直接预测 Loss 版本（推荐）
-python train_supervised_direct_loss.py
+python scripts/train/train_supervised_direct_loss.py
 
 # 标准监督学习版本
-python train_supervised_multi_var.py
+python scripts/train/train_supervised_multi_var.py
 
 # 归一化版本
-python train_supervised_direct_loss_normalized.py
+python scripts/train/train_supervised_direct_loss_normalized.py
 ```
 
 ---
@@ -168,10 +181,10 @@ python train_supervised_direct_loss_normalized.py
 
 ```bash
 # 评估单变量模型（指定变量）
-python eval_single_var_models.py --variable u850
+python scripts/eval/eval_single_var_models.py --variable u850
 
 # 评估多个模型并生成报告
-python evaluate_models_rmse.py
+python scripts/eval/evaluate_models_rmse.py
 # 输出: model_evaluation_results_v2.md
 ```
 
@@ -203,13 +216,13 @@ python evaluate_models_rmse.py
 
 ```bash
 # 生成主缓存（2015-2022年，耗时较长）
-CUDA_VISIBLE_DEVICES=0 python generate_cache.py
+CUDA_VISIBLE_DEVICES=0 python scripts/generate/generate_cache.py
 
 # 只生成2015年测试数据缓存
-CUDA_VISIBLE_DEVICES=0 python generate_cache_2015_test.py
+CUDA_VISIBLE_DEVICES=0 python scripts/generate/generate_cache_2015_test.py
 
 # 生成2020年测试数据缓存
-CUDA_VISIBLE_DEVICES=0 python generate_cache_2020_test.py
+CUDA_VISIBLE_DEVICES=0 python scripts/generate/generate_cache_2020_test.py
 ```
 
 #### 缓存数据格式
@@ -301,27 +314,27 @@ pip install earth2studio
 ```bash
 # 生成训练和测试所需的缓存数据
 # 这一步需要较长时间（数小时到数天，取决于数据量）
-CUDA_VISIBLE_DEVICES=0 python generate_cache.py
+CUDA_VISIBLE_DEVICES=0 python scripts/generate/generate_cache.py
 ```
 
 ### 3. 开始训练
 
 ```bash
-# 方式1：强化学习训练（带可视化）
+# 方式1：强化学习训练（带可视化，推荐）
 python main_cached_2022_vis.py --output-dir ./output/rl_exp
 
-# 方式2：监督学习训练（推荐）
-python train_supervised_direct_loss.py
+# 方式2：监督学习训练
+python scripts/train/train_supervised_direct_loss.py
 
-# 方式3：单变量独立训练
-python main_cached_single_var.py -v t850
+# 方式3：单变量独立训练（带可视化）
+python main_cached_single_var_vis.py -v t850
 ```
 
 ### 4. 评估模型
 
 ```bash
 # 评估并生成报告
-python evaluate_models_rmse.py
+python scripts/eval/evaluate_models_rmse.py
 ```
 
 ---
