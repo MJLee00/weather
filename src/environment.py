@@ -10,6 +10,7 @@ from scipy.stats import pearsonr
 import importlib
 import earth2studio.run as run
 from earth2studio.io import ZarrBackend
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # 假设 src.config 是一个配置文件，其中定义了所有大写常量
 import os
@@ -18,12 +19,14 @@ try:
     from src.config import (
         DEVICE, VARIABLES, BASE_MODELS, NUM_BASE_MODELS, BIAS,
         FORECAST_LEAD_TIME_HOURS, PREDICT_TIME, MAX_STEPS_PER_EPISODE,
-        PREDICTION_CACHE_DIR, USE_PREDICTION_CACHE
+        PREDICTION_CACHE_DIR, USE_PREDICTION_CACHE,
+        WEATHER_CACHE_DIR, USE_WEATHER_CACHE,
+        FULL_PREDICTION_CACHE_DIR, SAVE_FULL_PREDICTION
     )
 except ImportError:
     # 临时占位符，以便代码可以在没有外部 config 文件时运行，但生产环境必须定义这些常量
     print("WARNING: Using placeholder configuration. Please ensure src/config.py exists.")
-    DEVICE = 'cuda:1' if torch.cuda.is_available() else 'cpu'
+    DEVICE = 'cuda:0' if torch.cuda.is_available() else 'cpu'
     VARIABLES = ['t2m', 'z500'] 
     BASE_MODELS = ['FCN', 'Pangu'] # 示例模型
     NUM_BASE_MODELS = len(BASE_MODELS)
@@ -31,7 +34,11 @@ except ImportError:
     PREDICT_TIME = 8 # 48小时
     MAX_STEPS_PER_EPISODE = 100
     PREDICTION_CACHE_DIR = "./predictions_cache"
-    USE_PREDICTION_CACHE = True 
+    USE_PREDICTION_CACHE = True
+    WEATHER_CACHE_DIR = "./weather_cache"
+    USE_WEATHER_CACHE = True
+    FULL_PREDICTION_CACHE_DIR = "./predictions_cache_full"
+    SAVE_FULL_PREDICTION = True 
     
 # =========================================================================
 # 辅助函数: 预测缓存管理
@@ -112,6 +119,312 @@ def save_prediction_cache(model_name: str, start_time: datetime, prediction: np.
         print(f"⚠️ Failed to save cache for {model_name}: {e}")
 
 
+def save_full_prediction_cache(model_name: str, start_time: datetime, io_backend, cache_dir: str = None):
+    """
+    保存完整预测结果（所有变量）到缓存。
+    
+    目录结构: {cache_dir}/{model_name}/{time_str}/{variable_name}.npy
+    例如: ./weather_cache/Pangu6/20220101_000000/t850.npy
+    
+    参数:
+        model_name: 模型名称
+        start_time: 预测起始时间
+        io_backend: ZarrBackend 推理输出对象
+        cache_dir: 缓存目录
+    """
+    if cache_dir is None:
+        cache_dir = FULL_PREDICTION_CACHE_DIR
+    
+    time_str = start_time.strftime("%Y%m%d_%H%M%S")
+    output_dir = os.path.join(cache_dir, model_name, time_str)
+    
+    # 确保目录存在
+    os.makedirs(output_dir, exist_ok=True)
+    
+    try:
+        # 获取所有可用的变量名
+        all_variables = list(io_backend.root.keys())
+        
+        saved_count = 0
+        for var_name in all_variables:
+            try:
+                # 获取变量数据 [B, T, H, W]
+                var_data = io_backend[var_name][:]  # 完整数据包含初始时刻
+                var_path = os.path.join(output_dir, f"{var_name}.npy")
+                np.save(var_path, var_data)
+                saved_count += 1
+            except Exception as e:
+                print(f"⚠️ Failed to save variable {var_name}: {e}")
+        
+        # 保存元信息
+        meta_path = os.path.join(output_dir, "_meta.txt")
+        with open(meta_path, 'w') as f:
+            f.write(f"model: {model_name}\n")
+            f.write(f"time: {start_time}\n")
+            f.write(f"variables: {len(all_variables)}\n")
+            f.write(f"variable_list: {','.join(all_variables)}\n")
+        
+        print(f"💾 Saved full prediction ({saved_count} vars) to {output_dir}")
+    except Exception as e:
+        print(f"⚠️ Failed to save full prediction cache for {model_name}: {e}")
+
+
+def load_full_prediction_cache(model_name: str, start_time: datetime, variables: list = None, cache_dir: str = None):
+    """
+    加载完整预测缓存中的指定变量。
+    
+    参数:
+        model_name: 模型名称
+        start_time: 预测起始时间
+        variables: 要加载的变量列表，None 表示加载所有
+        cache_dir: 缓存目录
+    
+    返回:
+        dict: {变量名: numpy数组} 或 None（如果缓存不存在）
+    """
+    if cache_dir is None:
+        cache_dir = FULL_PREDICTION_CACHE_DIR
+    
+    time_str = start_time.strftime("%Y%m%d_%H%M%S")
+    cache_dir_path = os.path.join(cache_dir, model_name, time_str)
+    
+    if not os.path.exists(cache_dir_path):
+        return None
+    
+    try:
+        result = {}
+        
+        # 如果没有指定变量，加载所有 npy 文件
+        if variables is None:
+            npy_files = [f for f in os.listdir(cache_dir_path) if f.endswith('.npy')]
+            variables = [f[:-4] for f in npy_files]  # 去掉 .npy 后缀
+        
+        for var_name in variables:
+            var_path = os.path.join(cache_dir_path, f"{var_name}.npy")
+            if os.path.exists(var_path):
+                result[var_name] = np.load(var_path)
+        
+        if result:
+            print(f"✅ Loaded {len(result)} vars from cache: {cache_dir_path}")
+            return result
+        return None
+        
+    except Exception as e:
+        print(f"⚠️ Failed to load full prediction cache: {e}")
+        return None
+
+
+# =========================================================================
+# 辅助函数: 按变量缓存天气数据（供模型输入使用）
+# =========================================================================
+
+def _get_var_cache_path(time: datetime, variable: str, cache_dir: str = None) -> str:
+    """
+    生成单个变量天气数据缓存文件的路径。
+    
+    目录结构: {cache_dir}/by_var/{time_str}/{variable}.npy
+    """
+    if cache_dir is None:
+        cache_dir = WEATHER_CACHE_DIR
+    
+    time_str = time.strftime("%Y%m%d_%H%M%S")
+    return os.path.join(cache_dir, "by_var", time_str, f"{variable}.npy")
+
+
+def load_cached_var(time: datetime, variable: str, cache_dir: str = None):
+    """
+    加载单个变量的缓存数据。
+    
+    返回:
+        numpy array 如果缓存存在，否则 None
+    """
+    cache_path = _get_var_cache_path(time, variable, cache_dir)
+    
+    if os.path.exists(cache_path):
+        try:
+            return np.load(cache_path)
+        except Exception as e:
+            print(f"⚠️ Failed to load var cache {variable}: {e}")
+            return None
+    
+    return None
+
+
+def save_cached_var(time: datetime, variable: str, data_array: np.ndarray, cache_dir: str = None):
+    """
+    保存单个变量的数据到缓存。
+    """
+    if cache_dir is None:
+        cache_dir = WEATHER_CACHE_DIR
+    
+    cache_path = _get_var_cache_path(time, variable, cache_dir)
+    
+    # 确保目录存在
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    
+    try:
+        np.save(cache_path, data_array)
+    except Exception as e:
+        print(f"⚠️ Failed to save var cache {variable}: {e}")
+
+
+def check_vars_cached(time: datetime, variables: list, cache_dir: str = None) -> bool:
+    """
+    检查所有变量是否都已缓存。
+    """
+    for var in variables:
+        cache_path = _get_var_cache_path(time, var, cache_dir)
+        if not os.path.exists(cache_path):
+            return False
+    return True
+
+
+def cache_all_model_vars(data_source, time: datetime, variables: list, device, cache_dir: str = None):
+    """
+    缓存模型需要的所有变量。
+    
+    参数:
+        data_source: WB2ERA5 数据源
+        time: 时间点
+        variables: 变量列表
+        device: 计算设备
+        cache_dir: 缓存目录
+    """
+    # 检查哪些变量需要缓存
+    vars_to_cache = []
+    for var in variables:
+        if load_cached_var(time, var, cache_dir) is None:
+            vars_to_cache.append(var)
+    
+    if not vars_to_cache:
+        return  # 全部已缓存
+    
+    print(f"   ⬇️ Caching {len(vars_to_cache)} vars for {time}...")
+    
+    # 从 WB2 获取数据
+    weather, coords = data.fetch_data(
+        data_source,
+        np.array([time], dtype="datetime64[ns]"),
+        vars_to_cache,
+        device=device,
+    )
+    
+    # 分别保存每个变量
+    weather_np = weather.cpu().numpy()
+    for i, var in enumerate(vars_to_cache):
+        var_data = weather_np[:, i, :, :]  # [B, H, W]
+        save_cached_var(time, var, var_data, cache_dir)
+    
+    print(f"   💾 Cached {len(vars_to_cache)} vars for {time}")
+
+
+def load_cached_model_vars(time: datetime, variables: list, cache_dir: str = None):
+    """
+    从缓存加载模型需要的所有变量。
+    
+    返回:
+        (numpy array [B, V, H, W], success) 
+    """
+    var_arrays = []
+    for var in variables:
+        var_data = load_cached_var(time, var, cache_dir)
+        if var_data is None:
+            return None, False
+        var_arrays.append(var_data)
+    
+    # 合并: [B, V, H, W]
+    result = np.stack(var_arrays, axis=1)
+    return result, True
+
+
+# =========================================================================
+# 辅助函数: 天气数据（Ground Truth）缓存管理
+# =========================================================================
+
+def _get_weather_cache_path(time: datetime, variables: list, cache_dir: str = None) -> str:
+    """
+    生成天气数据缓存文件的路径。
+    
+    参数:
+        time: 时间点
+        variables: 变量列表
+        cache_dir: 缓存目录
+    
+    返回:
+        缓存文件的完整路径
+    """
+    if cache_dir is None:
+        cache_dir = WEATHER_CACHE_DIR
+    
+    # 将时间格式化为文件名安全的字符串
+    time_str = time.strftime("%Y%m%d_%H%M%S")
+    
+    # 变量名组合作为子目录标识
+    var_str = "_".join(sorted(variables))
+    var_cache_dir = os.path.join(cache_dir, var_str)
+    
+    return os.path.join(var_cache_dir, f"{time_str}.npz")
+
+
+def load_cached_weather(time: datetime, variables: list, cache_dir: str = None):
+    """
+    尝试加载缓存的天气数据。
+    
+    参数:
+        time: 时间点
+        variables: 变量列表
+        cache_dir: 缓存目录
+    
+    返回:
+        (weather_data, coords) 如果缓存存在，否则 (None, None)
+    """
+    cache_path = _get_weather_cache_path(time, variables, cache_dir)
+    
+    if os.path.exists(cache_path):
+        try:
+            cached = np.load(cache_path, allow_pickle=True)
+            weather_data = cached['weather_data']
+            coords = cached['coords'].item()  # .item() 将 0-d array 转回 dict
+            print(f"✅ Loaded cached weather data for {time}")
+            return weather_data, coords
+        except Exception as e:
+            print(f"⚠️ Failed to load weather cache: {e}")
+            return None, None
+    
+    return None, None
+
+
+def save_weather_cache(time: datetime, variables: list, weather_data, coords: dict, cache_dir: str = None):
+    """
+    保存天气数据到缓存。
+    
+    参数:
+        time: 时间点
+        variables: 变量列表
+        weather_data: 天气数据 (numpy数组或tensor)
+        coords: 坐标字典
+        cache_dir: 缓存目录
+    """
+    if cache_dir is None:
+        cache_dir = WEATHER_CACHE_DIR
+    
+    cache_path = _get_weather_cache_path(time, variables, cache_dir)
+    
+    # 确保目录存在
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    
+    try:
+        # 将 tensor 转换为 numpy
+        if hasattr(weather_data, 'cpu'):
+            weather_data = weather_data.cpu().numpy()
+        
+        # 保存数据和坐标
+        np.savez(cache_path, weather_data=weather_data, coords=coords)
+        print(f"💾 Saved weather cache for {time}")
+    except Exception as e:
+        print(f"⚠️ Failed to save weather cache: {e}")
+
+
 # =========================================================================
 # 辅助函数: 安全加载模型到指定设备
 # =========================================================================
@@ -172,12 +485,14 @@ class WeatherEnv(gym.Env):
         # 加载数据源和基础模型
         self.data_source = data.WB2ERA5(cache=True)
         self.base_models = {}
+        self.model_devices = {}  # 记录每个模型所在的 GPU
         
         # 获取可用 GPU 数量
         num_gpus = torch.cuda.device_count()
+        print(f"🖥️ Available GPUs: {num_gpus}")
         
-        # 迭代加载模型，固定使用 GPU 1
-        for model_name in BASE_MODELS:
+        # 迭代加载模型，分配到多张卡上
+        for idx, model_name in enumerate(BASE_MODELS):
             try:
                 module = importlib.import_module("earth2studio.models.px")
                 model_class = getattr(module, model_name, None)
@@ -185,18 +500,13 @@ class WeatherEnv(gym.Env):
                     print(f"Model {model_name} not found in earth2studio.models.px")
                     continue
                 
-                # --- 设备分配逻辑 ---
-                if num_gpus > 1:
-                    # 固定使用 GPU 1
-                    model_instance = safe_load_model(model_class, 1)
-                elif num_gpus > 0:
-                    # 只有一个 GPU，使用 GPU 0
-                    model_instance = safe_load_model(model_class, 0)
-                else:
-                    # 如果没有 GPU，加载到 CPU
-                    model_instance = safe_load_model(model_class, 0) 
+                # --- 设备分配逻辑：轮流分配到不同 GPU ---
+                gpu_idx = idx % num_gpus if num_gpus > 0 else 0
+                model_instance = safe_load_model(model_class, gpu_idx)
                 
                 self.base_models[model_name] = model_instance
+                self.model_devices[model_name] = gpu_idx
+                print(f"   {model_name} -> cuda:{gpu_idx}")
                 
             except Exception as e:
                 print(f"Error loading model {model_name}: {str(e)}. Skipping.")
@@ -225,6 +535,15 @@ class WeatherEnv(gym.Env):
         import time as _time
         MAX_RETRY = 100
 
+        # 尝试从缓存加载
+        if USE_WEATHER_CACHE:
+            cached_weather, cached_coords = load_cached_weather(time, VARIABLES)
+            if cached_weather is not None:
+                # 将 numpy 数组转换为 tensor 并移动到指定设备
+                weather_tensor = torch.from_numpy(cached_weather).to(DEVICE)
+                return weather_tensor, cached_coords
+
+        # 缓存未命中，从远程获取
         for k in range(MAX_RETRY):
             try:
                 weather, coords = data.fetch_data(
@@ -233,6 +552,11 @@ class WeatherEnv(gym.Env):
                     VARIABLES,
                     device=DEVICE,
                 )
+                
+                # 保存到缓存
+                if USE_WEATHER_CACHE:
+                    save_weather_cache(time, VARIABLES, weather, coords)
+                
                 return weather, coords
             except Exception as e:
                 print(f"⚠️ WB2 fetch failed (retry {k+1}/{MAX_RETRY}): {e}")
@@ -275,22 +599,77 @@ class WeatherEnv(gym.Env):
         return {"weather_data": weather_data, "model_mses": mses}
 
     def reset(self, seed=None, options=None):
-        """重置环境到起始点"""
+        """重置环境到起始点，随机选择一个起始时间"""
         super().reset(seed=seed)
         
-        self.current_time = self.start_date 
+        # 计算日期范围内的总天数
+        total_days = (self.end_date - self.start_date).days
+        # 随机选择一个起始日期（确保有足够的时间进行预测）
+        max_start_day = max(0, total_days - MAX_STEPS_PER_EPISODE)
+        if max_start_day > 0:
+            random_day = int(self.np_random.integers(0, max_start_day + 1))
+        else:
+            random_day = 0
+        
+        self.current_time = self.start_date + timedelta(days=random_day)
         self.step_count = 0
         
         # 初始MSEs为0
         initial_mses = np.zeros(NUM_BASE_MODELS, dtype=np.float32)
         
         observation = self._get_observation(self.current_time, initial_mses)
-        info = {}
+        info = {"start_time": self.current_time}
         
         return observation, info
         
+    def _run_single_model_inference(self, name, model, current_time):
+        """单个模型的推理任务（用于多线程并行）"""
+        # 获取该模型所在的 GPU
+        gpu_idx = self.model_devices.get(name, 0)
+        device = torch.device(f"cuda:{gpu_idx}" if torch.cuda.is_available() else "cpu")
+        
+        # 尝试从缓存加载预测结果
+        if USE_PREDICTION_CACHE:
+            cached_forecast = load_cached_prediction(name, current_time)
+            if cached_forecast is not None:
+                print(f"📦 [{name}] Using cached prediction on cuda:{gpu_idx}")
+                return name, cached_forecast
+        
+        # 运行模型推理
+        print(f"🔄 [{name}] Running inference on cuda:{gpu_idx}...")
+        model = model.to(device)
+        model.eval()
+
+        with torch.no_grad():
+            io = ZarrBackend()
+            _io = run.deterministic([current_time],
+                                    PREDICT_TIME,
+                                    model,
+                                    self.data_source,
+                                    io,
+                                    device=device)
+
+            # 提取当前实验所需的 4 个变量
+            arrays = [_io[VARIABLES[i]][:, 1:, :, :] for i in range(len(VARIABLES))]
+            forecast = np.stack(arrays, axis=2)
+
+            if name != 'Aurora':
+                forecast = forecast[:, :, :, :-1, :]
+            
+            # 保存完整预测（所有变量）到缓存
+            if SAVE_FULL_PREDICTION:
+                save_full_prediction_cache(name, current_time, _io)
+
+        # 保存当前实验所需的 4 变量预测到缓存
+        if USE_PREDICTION_CACHE:
+            save_prediction_cache(name, current_time, forecast)
+
+        torch.cuda.empty_cache()
+        print(f"✅ [{name}] Inference completed on cuda:{gpu_idx}")
+        return name, forecast
+
     def step(self, action):
-        """执行一个时间步（单线程、单GPU串行推理版）"""
+        """执行一个时间步（多线程并行推理，双GPU）"""
         import numpy as np
         import torch
 
@@ -308,55 +687,33 @@ class WeatherEnv(gym.Env):
         ground_truth_data = np.concatenate(ground_truth_data_list, axis=1)
         ground_truth_data = ground_truth_data[:, :, :, :-1, :]
 
-        # ===== 2) 单线程顺序推理 (支持缓存) =====
-        device = torch.device(DEVICE)
-        print(f"Using device: {device}")
-
-        model_order = []
-
-        for index, (name, model) in enumerate(self.base_models.items()):
-            print(f'current time is {self.current_time}, model index is {index}, inference model name is {name}')
-
-            # 尝试从缓存加载预测结果
-            cached_forecast = None
-            if USE_PREDICTION_CACHE:
-                cached_forecast = load_cached_prediction(name, self.current_time)
+        # ===== 2) 多线程并行推理 (双GPU) =====
+        print(f"\n🚀 Parallel inference at {self.current_time} using {torch.cuda.device_count()} GPUs...")
+        
+        # 使用线程池并行执行模型推理
+        with ThreadPoolExecutor(max_workers=len(self.base_models)) as executor:
+            # 提交所有推理任务
+            future_to_model = {
+                executor.submit(self._run_single_model_inference, name, model, self.current_time): name
+                for name, model in self.base_models.items()
+            }
             
-            if cached_forecast is not None:
-                # 使用缓存的预测结果
-                forecast = cached_forecast
-                print(f"📦 Using cached prediction for {name}")
-            else:
-                # 运行模型推理
-                model = model.to(device)
-                model.eval()
+            # 收集结果
+            for future in as_completed(future_to_model):
+                model_name = future_to_model[future]
+                try:
+                    name, forecast = future.result()
+                    forecasts[name] = forecast
+                except Exception as e:
+                    print(f"❌ [{model_name}] Inference failed: {e}")
+                    raise
 
-                with torch.no_grad():
-                    io = ZarrBackend()
-                    _io = run.deterministic([self.current_time],
-                                            PREDICT_TIME,
-                                            model,
-                                            self.data_source,
-                                            io,
-                                            device=device)
-
-                    arrays = [_io[VARIABLES[i]][:, 1:, :, :] for i in range(len(VARIABLES))]
-                    forecast = np.stack(arrays, axis=2)
-
-                    if name != 'Aurora':
-                        forecast = forecast[:, :, :, :-1, :]
-
-                # 保存预测结果到缓存
-                if USE_PREDICTION_CACHE:
-                    save_prediction_cache(name, self.current_time, forecast)
-
-                # 显式释放 GPU 显存
-                model = model.to("cpu")
-                torch.cuda.empty_cache()
-
-            forecasts[name] = forecast
-            individual_metrics[name] = self.calculate_detailed_metrics(forecast, ground_truth_data)
-            model_order.append(name)
+        # 计算各模型指标（按原始模型顺序）
+        model_order = list(self.base_models.keys())
+        for name in model_order:
+            individual_metrics[name] = self.calculate_detailed_metrics(forecasts[name], ground_truth_data)
+        
+        print(f"✅ All {len(model_order)} models completed!")
 
         # ===== 3) 加权集成 =====
         ensemble_forecast = np.zeros_like(ground_truth_data)

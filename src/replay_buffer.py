@@ -22,13 +22,13 @@ class ReplayBuffer:
         
         weather_datas, model_mses_list, actions, rewards, next_weather_datas, next_model_mses_list, dones = zip(*experiences)
 
-        # 转换为Torch张量
-        weather_datas = torch.vstack(weather_datas)
-        model_mses = torch.vstack(model_mses_list)
+        # 转换为Torch张量并移到GPU（buffer中存的是CPU张量）
+        weather_datas = torch.vstack(weather_datas).to(DEVICE)
+        model_mses = torch.vstack(model_mses_list).to(DEVICE)
         actions = torch.from_numpy(np.vstack(actions)).float().to(DEVICE)
         rewards = torch.from_numpy(np.vstack(rewards)).float().to(DEVICE)
-        next_weather_datas = torch.vstack(next_weather_datas)
-        next_model_mses = torch.vstack(next_model_mses_list)
+        next_weather_datas = torch.vstack(next_weather_datas).to(DEVICE)
+        next_model_mses = torch.vstack(next_model_mses_list).to(DEVICE)
         dones = torch.from_numpy(np.vstack(dones).astype(np.uint8)).float().to(DEVICE)
 
         return (weather_datas, model_mses, actions, rewards, next_weather_datas, next_model_mses, dones)

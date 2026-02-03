@@ -3,6 +3,10 @@ __pycache__/
 *.out
 collected_experience.pkl
 predictions_cache/
+predictions_cache_*/
 models/
 model_beta0.5/
 eval_results/
+weather_cache/
+output*/
+*.dat

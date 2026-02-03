@@ -91,20 +91,13 @@ class _WB2Base:
         ----
         Async fsspec expects initialization inside of the execution loop
         """
-        import aiohttp
-        from aiohttp_socks import ProxyConnector
-        proxy_url = "socks5://127.0.0.1:10808"
-        connector = ProxyConnector.from_url(proxy_url)
-
-        # Create an aiohttp ClientSession with the proxy
-        session = aiohttp.ClientSession(connector=connector)
+        # 直接访问 GCS，不使用代理
         fs = gcsfs.GCSFileSystem(
             cache_timeout=5,
             token="anon",  # noqa: S106 # nosec B106
             access="read_only",
             block_size=8**200,
             asynchronous=True,
-            session_kwargs={"connector": connector}
         )
 
         if self._cache:

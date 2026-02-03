@@ -107,20 +107,31 @@ for episode = 1 to MAX_EPISODES:
         # 3. 存储经验
         R.add(s, a, r, s', done)
         
-        # 4. 更新网络
-        if len(R) > BATCH_SIZE:
-            # 采样一批经验
-            batch = R.sample(BATCH_SIZE)
+        # 4. 存储经验（注意：这里不更新网络！）
+        R.add(s, a, r, s', done)  # 将单个经验存入回放池
+        
+        # 5. 更新网络（不是每个step都更新，而是按间隔更新）
+        if i_episode % UPDATE_INTERVAL == 0:  # 例如每1个episode更新一次
+            if len(R) >= BATCH_SIZE:
+                for _ in range(UPDATE_EPOCHS):  # 更新多个epoch
+                    # 采样一批经验 (batch包含: s, a, r, s', done)
+                    batch = R.sample(BATCH_SIZE)  # batch.shape = (BATCH_SIZE, ...)
             
             # 更新Critic
-            a' = Actor_target(s')
+                    # 使用batch中的下一状态s'，通过Actor_target网络生成下一动作a'
+                    a' = Actor_target(s')  # a'是batch中每个样本的下一动作
+                    # 计算目标Q值：使用batch中的奖励r和下一状态s'
             Q_target = r + γ * Critic_target(s', a') * (1 - done)
+                    # 计算当前Q值：使用batch中的状态s和动作a
             Q_current = Critic(s, a)
+                    # Critic损失：比较当前Q值和目标Q值
             Critic_loss = MSE(Q_current, Q_target)
             更新 Critic网络
             
             # 更新Actor
-            Actor_loss = -Critic(s, Actor(s)).mean()
+                    # Actor损失：使用batch中的状态s，通过Actor网络生成动作，然后用Critic评估
+                    # 注意：这里Actor的输入是batch中的状态s，不是动作a
+                    Actor_loss = -Critic(s, Actor(s)).mean()  # Actor(s)是batch中每个样本的新动作
             更新 Actor网络
             
             # 软更新目标网络
@@ -128,6 +139,68 @@ for episode = 1 to MAX_EPISODES:
             θ_Q' ← τ*θ_Q + (1-τ)*θ_Q'
         
         s = s'
+```
+
+**关于step和batch的详细说明**：
+
+1. **每个step（训练循环中的step）做什么？**
+   - ❌ **不是**采样batch作为输入
+   - ✅ **是**：执行一个动作，获得一个经验，存入回放池
+   ```
+   Step 1: 执行动作 → 获得经验(s1, a1, r1, s1', done1) → 存入回放池
+   Step 2: 执行动作 → 获得经验(s2, a2, r2, s2', done2) → 存入回放池
+   Step 3: 执行动作 → 获得经验(s3, a3, r3, s3', done3) → 存入回放池
+   ...
+   ```
+   - 每个step只产生**一个经验**，不立即更新网络
+
+2. **什么时候采样batch并更新网络？**
+   - ✅ **按间隔更新**：不是每个step都更新，而是按`UPDATE_INTERVAL`控制
+   ```
+   Episode 1: 收集7个经验 → Episode结束 → 更新网络（采样batch）
+   Episode 2: 收集7个经验 → Episode结束 → 更新网络（采样batch）
+   ...
+   ```
+   - 更新时：从回放池随机采样`BATCH_SIZE`个历史经验
+   - 使用这个batch计算loss并更新网络
+
+3. **batch是什么？**
+   - batch是从经验回放池中随机采样的一批历史经验
+   - 包含：`(s, a, r, s', done)` 共BATCH_SIZE个样本（可能来自不同的step/episode）
+   - 形状：每个元素都是 `(BATCH_SIZE, ...)` 的张量
+
+4. **batch用于Actor的输入吗？**
+   - ✅ **是的**！batch中的状态 `s` 作为Actor的输入
+   - 在Actor更新时：`Actor(s)` - 使用batch中的状态s，让Actor网络生成新的动作
+   - 在Critic更新时：`Actor_target(s')` - 使用batch中的下一状态s'，让Actor_target生成下一动作
+
+5. **batch参与loss计算吗？**
+   - ✅ **是的**！batch中的所有数据都参与loss计算：
+     - **Critic_loss**：
+       - `Q_current = Critic(s, a)` - 使用batch中的状态s和动作a
+       - `Q_target = r + γ * Critic_target(s', a')` - 使用batch中的奖励r、下一状态s'和下一动作a'
+       - `Critic_loss = MSE(Q_current, Q_target)` - 计算均方误差
+     - **Actor_loss**：
+       - `Actor_loss = -Critic(s, Actor(s)).mean()` - 使用batch中的状态s，让Actor生成动作，然后用Critic评估
+
+6. **为什么需要batch？**
+   - **稳定训练**：单个样本的梯度噪声大，batch平均后更稳定
+   - **打破相关性**：随机采样打破时间序列的相关性
+   - **提高效率**：批量计算比逐个样本计算更高效（GPU并行）
+
+7. **总结：step vs batch**
+   ```
+   训练循环：
+   ├─ Step 1: 执行动作 → 获得1个经验 → 存入回放池
+   ├─ Step 2: 执行动作 → 获得1个经验 → 存入回放池
+   ├─ Step 3: 执行动作 → 获得1个经验 → 存入回放池
+   └─ ... (继续收集经验)
+   
+   Episode结束：
+   └─ 更新网络：
+       ├─ 从回放池采样BATCH_SIZE个经验（可能来自不同step/episode）
+       ├─ 使用batch计算loss
+       └─ 更新网络参数
 ```
 
 ### 2.4 为什么需要目标网络？
@@ -903,11 +976,11 @@ def train():
             next_state, reward, terminated, truncated, info = env.step(action)
             # reward: 标量，例如 0.5
             
-            # 3. 存储经验并学习
+            # 3. 存储经验（注意：这里不更新网络！）
             agent.step(state, action, reward, next_state, terminated or truncated)
             # 解释: 
-            # - 将(s, a, r, s', done)存入回放池
-            # - 如果回放池有足够样本，更新网络
+            # - 将单个经验(s, a, r, s', done)存入回放池
+            # - 不立即更新网络（避免每个step都更新，减少计算开销）
             
             # 4. 更新状态
             state = next_state
@@ -916,6 +989,120 @@ def train():
             # 5. 检查是否终止
             if terminated or truncated:
                 break
+```
+
+**重要：每一步的输入来源说明**
+
+1. **Episode开始时（reset）**：
+   - 随机选择一个起始时间点（例如：2022-01-03 00:00）
+   - 从缓存读取该时间点的天气数据作为初始状态 `s`
+   - `current_time = 2022-01-03 00:00`
+
+2. **每一步（step）的输入来源**：
+   - ✅ **从缓存读取**，不是上一步的输出
+   - 状态 `s` 包含：
+     - `weather_data`: 基于 `current_time` 从缓存读取的天气数据
+     - `model_mses`: 上一步计算的各模型RMSE（用于指导权重选择）
+   
+3. **每一步（step）的执行过程**：
+   ```python
+   # Step 1: 使用当前时间从缓存读取预测数据
+   forecast = load_cached_prediction(model_name, self.current_time)
+   # 例如: current_time = 2022-01-03 00:00
+   # 读取的是该时间点的预测（预测未来24小时）
+   
+   # Step 2: 计算Ground Truth（未来24小时的真实数据）
+   for i in range(PREDICT_TIME):  # 4个时间步
+       gt_time = current_time + lead_time * (i + 1)
+       # 从缓存读取: 2022-01-03 06:00, 12:00, 18:00, 2022-01-04 00:00
+   
+   # Step 3: 执行动作（加权集成）
+   ensemble = w1*Pangu6 + w2*FuXi + w3*FengWu + w4*Aurora
+   
+   # Step 4: 计算奖励
+   reward = f(ensemble, ground_truth)
+   
+   # Step 5: 时间推进（关键！）
+   self.current_time += PREDICT_TIME * lead_time
+   # current_time 从 2022-01-03 00:00 → 2022-01-04 00:00（向前24小时）
+   
+   # Step 6: 生成下一状态
+   next_state = _get_observation(self.current_time, individual_mses)
+   # 基于新的current_time从缓存读取新的天气数据
+   ```
+
+4. **时间推进逻辑**：
+   - 每一步预测未来24小时（4个时间步 × 6小时）
+   - 执行完动作后，`current_time` 向前推进24小时
+   - 下一步的状态基于新的时间点从缓存读取
+   - **不是使用上一步的预测结果，而是读取新的时间点的数据**
+
+5. **示例时间线**：
+   ```
+   Episode开始: reset()
+   ├─ current_time = 2022-01-03 00:00
+   ├─ state = 读取缓存(2022-01-03 00:00)
+   
+   Step 1:
+   ├─ 输入: state (2022-01-03 00:00的天气数据)
+   ├─ 动作: 权重组合
+   ├─ 预测: 2022-01-03 00:00 → 未来24小时
+   ├─ GT: 从缓存读取 2022-01-03 06:00~2022-01-04 00:00
+   ├─ 奖励: 基于预测和GT计算
+   ├─ 时间推进: current_time = 2022-01-04 00:00
+   └─ next_state = 读取缓存(2022-01-04 00:00)  ← 新的时间点！
+   
+   Step 2:
+   ├─ 输入: state (2022-01-04 00:00的天气数据)  ← 不是Step1的输出！
+   ├─ 预测: 2022-01-04 00:00 → 未来24小时
+   ├─ GT: 从缓存读取 2022-01-04 06:00~2022-01-05 00:00
+   ├─ 时间推进: current_time = 2022-01-05 00:00
+   └─ next_state = 读取缓存(2022-01-05 00:00)
+   
+   ... 继续7步
+   ```
+
+6. **步之间的关系**：
+   
+   **时间上是连续的，但预测是独立的**：
+   
+   ```
+   时间轴: ──────────────────────────────────────────────────>
+          2022-01-03  2022-01-04  2022-01-05  2022-01-06  ...
+           00:00       00:00       00:00       00:00
+             │           │           │           │
+             │           │           │           │
+   Step 1:   ├─输入(真实)│           │           │
+             ├─预测24h───┼───────────┤           │
+             │           │           │           │
+   Step 2:   │           ├─输入(真实)│           │
+             │           ├─预测24h───┼───────────┤
+             │           │           │           │
+   Step 3:   │           │           ├─输入(真实)│
+             │           │           ├─预测24h───┼─────────>
+             │           │           │           │
+   ```
+   
+   **关键点**：
+   - ✅ **时间连续**：Step 1 → Step 2 → Step 3 的时间点是连续的（每次+24小时）
+   - ✅ **预测独立**：每一步都是独立的24小时预测，不是自回归的
+     - Step 1预测：2022-01-03 00:00 → 2022-01-04 00:00（24小时）
+     - Step 2预测：2022-01-04 00:00 → 2022-01-05 00:00（24小时，独立预测）
+     - Step 3预测：2022-01-05 00:00 → 2022-01-06 00:00（24小时，独立预测）
+   - ✅ **输入是真实数据**：每一步的输入都是从缓存读取的真实历史天气数据
+     - Step 1输入：2022-01-03 00:00的真实数据（从缓存）
+     - Step 2输入：2022-01-04 00:00的真实数据（从缓存，不是Step1的预测）
+     - Step 3输入：2022-01-05 00:00的真实数据（从缓存，不是Step2的预测）
+   
+   **类比理解**：
+   - 就像每天早晨做天气预报：每天都是基于当天的真实数据，独立预测未来24小时
+   - 不是"用昨天的预测来预测今天"，而是"用今天的真实数据预测明天"
+
+7. **为什么这样设计？**：
+   - ✅ **使用真实历史数据训练**：每一步都基于真实的历史天气数据，而不是使用模型预测的结果
+   - ✅ **避免误差累积**：如果使用上一步的预测作为输入，误差会累积
+   - ✅ **学习真实场景**：模拟真实应用场景，每次都是基于当前时刻的真实数据进行预测
+   - ✅ **时间连续但预测独立**：时间上是连续的（模拟连续多天的预测），但每一步都是独立的预测任务
         
         # ========== Episode结束 ==========
         scores.append(episode_reward)
@@ -924,9 +1111,13 @@ def train():
         print(f"Episode {i_episode}\tReward: {episode_reward:.2f}\t"
               f"Ensemble MSE: {info.get('ensemble_mse', 0):.4f}")
         
-        # 定期更新网络（额外训练）
-        if i_episode % UPDATE_INTERVAL == 0:
-            for _ in range(UPDATE_EPOCHS):  # UPDATE_EPOCHS = 20
+        # ========== 更新网络（按间隔更新，不是每个step都更新）==========
+        if i_episode % UPDATE_INTERVAL == 0:  # UPDATE_INTERVAL = 1（每个episode更新一次）
+            if len(agent.replay_buffer) >= BATCH_SIZE:  # 确保有足够样本
+                for _ in range(UPDATE_EPOCHS):  # UPDATE_EPOCHS = 20（更新20次）
+                    # 从回放池采样batch_size个经验
+                    batch = agent.replay_buffer.sample()  # batch.shape = (BATCH_SIZE, ...)
+                    # 使用batch更新网络
                 agent.update_model()
         
         # 保存检查点
