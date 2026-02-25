@@ -39,7 +39,7 @@ from src.config import *
 TRAIN_BATCH_SIZE = 64  # 训练批次大小，覆盖 config.py 中的 BATCH_SIZE
 
 # 评估结果保存目录
-EVAL_OUTPUT_DIR = "./eval_results_2022_bs64"
+EVAL_OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/eval_results_2022_bs64"
 os.makedirs(EVAL_OUTPUT_DIR, exist_ok=True)
 
 
@@ -483,8 +483,8 @@ def train_cached():
     print(f"📦 Training batch size: {TRAIN_BATCH_SIZE}")
 
     # 配置
-    models_dir = "./models_2022_bs64"
-    best_model_dir = "./best_model_2022_bs64"
+    models_dir = "/data/work/wrm/project/weather-main/output_202602/models_2022_bs64"
+    best_model_dir = "/data/work/wrm/project/weather-main/output_202602/best_model_2022_bs64"
     os.makedirs(models_dir, exist_ok=True)
     os.makedirs(best_model_dir, exist_ok=True)
     

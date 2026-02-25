@@ -40,7 +40,7 @@ from src.config import *
 TRAIN_BATCH_SIZE = 64  # 训练批次大小，覆盖 config.py 中的 BATCH_SIZE
 
 # 评估结果保存目录
-EVAL_OUTPUT_DIR = "./eval_results_multi_var"
+EVAL_OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/eval_results_multi_var"
 os.makedirs(EVAL_OUTPUT_DIR, exist_ok=True)
 
 
@@ -543,8 +543,8 @@ def train_multi_var():
     print(f"📦 Training batch size: {TRAIN_BATCH_SIZE}")
 
     # 配置
-    models_dir = "./models_multi_var"
-    best_model_dir = "./best_model_multi_var"
+    models_dir = "/data/work/wrm/project/weather-main/output_202602/models_multi_var"
+    best_model_dir = "/data/work/wrm/project/weather-main/output_202602/best_model_multi_var"
     os.makedirs(models_dir, exist_ok=True)
     os.makedirs(best_model_dir, exist_ok=True)
     

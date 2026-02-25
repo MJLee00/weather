@@ -543,6 +543,10 @@ def train_multi_var_vis():
             agent.step(state, action, reward, next_state, terminated or truncated)
             state = next_state
             episode_reward += reward
+
+            # 定期释放 CUDA 缓存，防止显存碎片化累积
+            if t % 10 == 9:
+                torch.cuda.empty_cache()
             
             if terminated or truncated:
                 break

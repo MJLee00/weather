@@ -5,6 +5,11 @@
 遍历output_single_var_vis/models下的所有模型checkpoint，评估并记录RMSE变化和最好值
 """
 import os
+# Add project root to path
+import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import re
 import csv
 import glob
@@ -25,8 +30,8 @@ from src.config import (
 # =========================================================================
 # 配置
 # =========================================================================
-MODELS_DIR = "./output_single_var_vis/models"
-EVAL_OUTPUT_DIR = "./output_single_var_vis/eval_results"
+MODELS_DIR = "/data/work/wrm/project/weather-main/output_202602/single_var_vis/models"
+EVAL_OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/single_var_vis/eval_results"
 TEST_TIMES = [datetime(2015, 1, d) for d in range(1, 11)]  # 2015-01-01 to 2015-01-10
 
 os.makedirs(EVAL_OUTPUT_DIR, exist_ok=True)

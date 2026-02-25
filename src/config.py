@@ -5,13 +5,13 @@ import torch
 # 从 earth2studio.data 中选择变量
 VARIABLES = ["t850","z500","v925","u850"]
 # 基础天气模型列表 (从 earth2studio.models 加载)
-BASE_MODELS = ["Pangu6", "FuXi", "FengWu", "Aurora"] # 您可以添加更多模型，例如 "Aurora"
+BASE_MODELS = ["Pangu6", "FuXi", "FengWu", "Aurora"]
 NUM_BASE_MODELS = len(BASE_MODELS)
 UPDATE_EPOCHS = 20
 PREDICT_TIME = 4  # 固定为4个时间步（6小时×4=24小时），每个时间点只预测后24小时。如需更长预测请拆分到多个连续时间点            
 # 使用的数据源
 
-FORECAST_LEAD_TIME_HOURS = 6 # 预报的未来时间
+FORECAST_LEAD_TIME_HOURS =6 # 预报的未来时间
 
 # -- RL Agent Configurations --
 DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"

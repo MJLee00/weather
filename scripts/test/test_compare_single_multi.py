@@ -9,6 +9,11 @@
 5. 绘制比较图
 """
 import os
+# Add project root to path
+import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import csv
 import torch
 import numpy as np
@@ -37,10 +42,10 @@ from src.environment import (
 )
 
 # 配置
-OUTPUT_DIR = "./eval_results_compare"
-CACHED_MODEL_DIR = "./best_model_cached"  # 标准版（所有变量共用权重）
-MULTI_VAR_MODEL_DIR = "./best_model_multi_var"  # 多变量版（每变量不同权重）
-SINGLE_VAR_MODEL_DIR = "./best_model_single_var"  # 单变量版（每变量独立模型）
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/eval_results_compare"
+CACHED_MODEL_DIR = "/data/work/wrm/project/weather-main/output_202602/best_model_cached"  # 标准版（所有变量共用权重）
+MULTI_VAR_MODEL_DIR = "/data/work/wrm/project/weather-main/output_202602/best_model_multi_var"  # 多变量版（每变量不同权重）
+SINGLE_VAR_MODEL_DIR = "/data/work/wrm/project/weather-main/output_202602/best_model_single_var"  # 单变量版（每变量独立模型）
 
 # 历史MSE计算的前推时间配置
 MSE_LEAD_HOURS = 48

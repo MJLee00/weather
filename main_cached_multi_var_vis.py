@@ -50,7 +50,7 @@ def parse_args():
 TRAIN_BATCH_SIZE = 64  # 训练批次大小
 
 # 输出目录
-OUTPUT_BASE_DIR = "./output_202602/singleinone_vts7"
+OUTPUT_BASE_DIR = "./output_202602/singleinone_vts7_v2"
 PLOT_OUTPUT_DIR = os.path.join(OUTPUT_BASE_DIR, "plots")
 EVAL_OUTPUT_DIR = os.path.join(OUTPUT_BASE_DIR, "eval_results")
 MODELS_DIR = os.path.join(OUTPUT_BASE_DIR, "models")
@@ -79,6 +79,7 @@ class MultiVarTrainingLogger:
         self.var_weights_history = {var: [] for var in VARIABLES}  # {var: [(episode, [w0,w1,w2,w3]), ...]}
         
         self.step_rewards = []
+        self.step_weights = []  # [(episode, step, weights_matrix), ...] 与 2022_vis 对齐
         self.eval_results = []  # [(episode, {var: rmse}, ensemble_rmse), ...]
         
         self.current_episode = 0
@@ -110,6 +111,9 @@ class MultiVarTrainingLogger:
         for var_idx, var in enumerate(VARIABLES):
             self.var_weights_history[var].append((self.current_episode, action_matrix[var_idx].copy()))
         
+        # 保存完整的权重矩阵（与 2022_vis 对齐）
+        self.step_weights.append((self.current_episode, self.current_step, action_matrix.copy()))
+        
         self.current_step += 1
     
     def end_episode(self):
@@ -121,6 +125,21 @@ class MultiVarTrainingLogger:
     
     def log_eval(self, episode, var_rmses, ensemble_rmse):
         self.eval_results.append((episode, var_rmses, ensemble_rmse))
+    
+    def get_episode_summary(self, episode_idx=-1):
+        """获取指定 episode 的汇总"""
+        if episode_idx < 0:
+            episode_idx = len(self.episode_rewards) + episode_idx
+        if episode_idx >= len(self.episode_rewards):
+            return None
+        
+        return {
+            'episode': episode_idx + 1,
+            'total_reward': self.episode_rewards[episode_idx],
+            'avg_r_main_norm': self.episode_r_main_norms[episode_idx],
+            'avg_r_rank_norm': self.episode_r_rank_norms[episode_idx],
+            'avg_r_gain_norm': self.episode_r_gain_norms[episode_idx],
+        }
 
 
 # =========================================================================
@@ -293,6 +312,232 @@ def save_training_log_csv(logger, save_dir):
                 f"{logger.episode_r_rank_norms[i]:.6f}",
                 f"{logger.episode_r_gain_norms[i]:.6f}"
             ])
+    print(f"📄 Training log saved to: {csv_path}")
+
+
+def plot_all_reward_components(logger, save_path):
+    """在同一图中绘制所有 reward 组成部分"""
+    if len(logger.episode_rewards) < 1:
+        print("⚠️ Not enough data to plot")
+        return
+    
+    fig, ax = plt.subplots(figsize=(14, 8))
+    episodes = range(1, len(logger.episode_rewards) + 1)
+    
+    ax.plot(episodes, logger.episode_r_main_norms, 'g-', linewidth=1.5, 
+            alpha=0.8, label='r_main_norm (sMAPE)')
+    ax.plot(episodes, logger.episode_r_rank_norms, 'orange', linewidth=1.5, 
+            alpha=0.8, label='r_rank_avg (Ranking)')
+    ax.plot(episodes, logger.episode_r_gain_norms, 'purple', linewidth=1.5, 
+            alpha=0.8, label='r_gain_avg (Improvement)')
+    
+    ax.axhline(y=0, color='k', linestyle='--', alpha=0.3)
+    ax.set_xlabel('Episode', fontsize=12)
+    ax.set_ylabel('Reward Component Value (avg)', fontsize=12)
+    ax.set_title('Reward Components During Training', fontsize=14)
+    ax.legend(loc='upper right', fontsize=10)
+    ax.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"📊 Reward components plot saved to: {save_path}")
+
+
+def plot_episode_steps_multi_var(logger, episode, save_dir):
+    """绘制指定 episode 内每个 step 的详细数据（多变量版）"""
+    step_data = [(s, r) for (e, s, r) in logger.step_rewards if e == episode]
+    weight_data = [(s, w) for (e, s, w) in logger.step_weights if e == episode]
+    
+    if len(step_data) == 0:
+        print(f"⚠️ No step data found for episode {episode}")
+        return
+    
+    steps = [s for s, _ in step_data]
+    rewards_total = [r.get('reward_total', 0) for _, r in step_data]
+    r_main = [r.get('r_main_norm', 0) for _, r in step_data]
+    r_rank = [r.get('r_rank_avg', 0) for _, r in step_data]
+    r_gain = [r.get('r_gain_avg', 0) for _, r in step_data]
+    
+    # 创建 3x2 子图
+    fig, axes = plt.subplots(3, 2, figsize=(16, 18))
+    fig.suptitle(f'Episode {episode} - Step-by-Step Details (Multi-Variable)', fontsize=16, fontweight='bold')
+    
+    # 子图1: 总 Reward
+    ax1 = axes[0, 0]
+    ax1.plot(steps, rewards_total, 'b-o', markersize=4, linewidth=1.5, alpha=0.8)
+    ax1.axhline(y=0, color='k', linestyle='--', alpha=0.3)
+    ax1.set_xlabel('Step', fontsize=11)
+    ax1.set_ylabel('Total Reward', fontsize=11)
+    ax1.set_title('Total Reward per Step', fontsize=12)
+    ax1.grid(True, alpha=0.3)
+    
+    # 子图2: Reward 组成部分
+    ax2 = axes[0, 1]
+    ax2.plot(steps, r_main, 'g-', linewidth=1.5, alpha=0.8, label='r_main_norm')
+    ax2.plot(steps, r_rank, 'orange', linewidth=1.5, alpha=0.8, label='r_rank_avg')
+    ax2.plot(steps, r_gain, 'purple', linewidth=1.5, alpha=0.8, label='r_gain_avg')
+    ax2.axhline(y=0, color='k', linestyle='--', alpha=0.3)
+    ax2.set_xlabel('Step', fontsize=11)
+    ax2.set_ylabel('Reward Component', fontsize=11)
+    ax2.set_title('Reward Components per Step', fontsize=12)
+    ax2.legend(loc='upper right', fontsize=9)
+    ax2.grid(True, alpha=0.3)
+    
+    # 子图3-6: 每个变量的权重变化
+    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728']
+    for var_idx, var in enumerate(VARIABLES[:4]):  # 最多显示 4 个变量
+        if var_idx < 2:
+            ax = axes[1, var_idx]
+        else:
+            ax = axes[2, var_idx - 2]
+        
+        # 提取该变量的权重
+        var_weights = {name: [] for name in BASE_MODELS}
+        for _, w_matrix in weight_data:
+            for model_idx, name in enumerate(BASE_MODELS):
+                var_weights[name].append(w_matrix[var_idx, model_idx])
+        
+        for model_idx, name in enumerate(BASE_MODELS):
+            ax.plot(steps[:len(var_weights[name])], var_weights[name], 
+                     color=colors[model_idx % len(colors)], linewidth=1.5, alpha=0.8, label=name)
+        
+        ax.set_xlabel('Step', fontsize=11)
+        ax.set_ylabel('Weight', fontsize=11)
+        ax.set_title(f'Weights for {var}', fontsize=12)
+        ax.legend(loc='upper right', fontsize=9)
+        ax.set_ylim(0, 1)
+        ax.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    
+    episode_dir = os.path.join(save_dir, "episode_steps")
+    os.makedirs(episode_dir, exist_ok=True)
+    save_path = os.path.join(episode_dir, f"episode_{episode}_steps.png")
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    print(f"📊 Episode {episode} step details saved to: {save_path}")
+
+
+def plot_recent_episodes_steps_multi_var(logger, save_dir, num_recent=5):
+    """绘制最近几个 episode 的 step 级别数据对比（多变量版）"""
+    if len(logger.episode_rewards) == 0:
+        print("⚠️ No episode data to plot")
+        return
+    
+    total_episodes = len(logger.episode_rewards)
+    recent_episodes = list(range(max(1, total_episodes - num_recent + 1), total_episodes + 1))
+    
+    fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+    fig.suptitle(f'Recent {len(recent_episodes)} Episodes - Step Comparison', fontsize=16, fontweight='bold')
+    
+    colors = plt.cm.viridis(np.linspace(0, 1, len(recent_episodes)))
+    
+    for idx, ep in enumerate(recent_episodes):
+        step_data = [(s, r) for (e, s, r) in logger.step_rewards if e == ep]
+        weight_data = [(s, w) for (e, s, w) in logger.step_weights if e == ep]
+        
+        if len(step_data) == 0:
+            continue
+        
+        steps = [s for s, _ in step_data]
+        rewards = [r.get('reward_total', 0) for _, r in step_data]
+        cumsum_rewards = np.cumsum(rewards)
+        
+        # 子图1: 每个 step 的 reward
+        axes[0, 0].plot(steps, rewards, color=colors[idx], 
+                        linewidth=1.2, alpha=0.8, label=f'Ep {ep}')
+        
+        # 子图2: 累积 reward
+        axes[0, 1].plot(steps, cumsum_rewards, color=colors[idx],
+                        linewidth=1.2, alpha=0.8, label=f'Ep {ep}')
+        
+        # 子图3: 第一个变量的第一个模型权重
+        if len(weight_data) > 0:
+            first_var_first_model_weights = [w[0, 0] for _, w in weight_data]
+            axes[1, 0].plot(steps[:len(first_var_first_model_weights)], first_var_first_model_weights, 
+                           color=colors[idx], linewidth=1.2, alpha=0.8, label=f'Ep {ep}')
+        
+        # 子图4: r_gain_avg
+        r_gain = [r.get('r_gain_avg', 0) for _, r in step_data]
+        axes[1, 1].plot(steps, r_gain, color=colors[idx],
+                        linewidth=1.2, alpha=0.8, label=f'Ep {ep}')
+    
+    axes[0, 0].set_xlabel('Step', fontsize=11)
+    axes[0, 0].set_ylabel('Reward', fontsize=11)
+    axes[0, 0].set_title('Step Reward', fontsize=12)
+    axes[0, 0].legend(loc='upper right', fontsize=8)
+    axes[0, 0].grid(True, alpha=0.3)
+    axes[0, 0].axhline(y=0, color='k', linestyle='--', alpha=0.3)
+    
+    axes[0, 1].set_xlabel('Step', fontsize=11)
+    axes[0, 1].set_ylabel('Cumulative Reward', fontsize=11)
+    axes[0, 1].set_title('Cumulative Reward', fontsize=12)
+    axes[0, 1].legend(loc='upper left', fontsize=8)
+    axes[0, 1].grid(True, alpha=0.3)
+    
+    axes[1, 0].set_xlabel('Step', fontsize=11)
+    axes[1, 0].set_ylabel(f'{VARIABLES[0]}-{BASE_MODELS[0]} Weight', fontsize=11)
+    axes[1, 0].set_title(f'{VARIABLES[0]}-{BASE_MODELS[0]} Weight per Step', fontsize=12)
+    axes[1, 0].legend(loc='upper right', fontsize=8)
+    axes[1, 0].set_ylim(0, 1)
+    axes[1, 0].grid(True, alpha=0.3)
+    
+    axes[1, 1].set_xlabel('Step', fontsize=11)
+    axes[1, 1].set_ylabel('r_gain_avg', fontsize=11)
+    axes[1, 1].set_title('Improvement Reward (r_gain_avg)', fontsize=12)
+    axes[1, 1].legend(loc='upper right', fontsize=8)
+    axes[1, 1].grid(True, alpha=0.3)
+    axes[1, 1].axhline(y=0, color='k', linestyle='--', alpha=0.3)
+    
+    plt.tight_layout()
+    save_path = os.path.join(save_dir, "recent_episodes_steps.png")
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    print(f"📊 Recent episodes step comparison saved to: {save_path}")
+
+
+def save_step_level_csv_multi_var(logger, save_dir):
+    """保存每个 step 的详细数据到 CSV（多变量版）"""
+    csv_path = os.path.join(save_dir, "step_level_log.csv")
+    
+    with open(csv_path, 'w', newline='') as f:
+        writer = csv.writer(f)
+        # 生成表头：Episode, Step, Reward_Total, r_main_norm, r_rank_avg, r_gain_avg, Weight_var_model...
+        header = ['Episode', 'Step', 'Reward_Total', 'r_main_norm', 'r_rank_avg', 'r_gain_avg']
+        for var in VARIABLES:
+            for model in BASE_MODELS:
+                header.append(f'Weight_{var}_{model}')
+        writer.writerow(header)
+        
+        reward_dict = {(e, s): r for e, s, r in logger.step_rewards}
+        weight_dict = {(e, s): w for e, s, w in logger.step_weights}
+        
+        all_keys = sorted(set(reward_dict.keys()) | set(weight_dict.keys()))
+        
+        for (ep, step) in all_keys:
+            r = reward_dict.get((ep, step), {})
+            w = weight_dict.get((ep, step), None)
+            
+            row = [
+                ep, step,
+                f"{r.get('reward_total', 0):.6f}",
+                f"{r.get('r_main_norm', 0):.6f}",
+                f"{r.get('r_rank_avg', 0):.6f}",
+                f"{r.get('r_gain_avg', 0):.6f}",
+            ]
+            
+            if w is not None:
+                for var_idx in range(NUM_VARIABLES):
+                    for model_idx in range(NUM_BASE_MODELS):
+                        row.append(f"{w[var_idx, model_idx]:.6f}")
+            else:
+                for _ in range(NUM_VARIABLES * NUM_BASE_MODELS):
+                    row.append("0.000000")
+            
+            writer.writerow(row)
+    
+    print(f"📄 Step-level log saved to: {csv_path}")
 
 
 # =========================================================================
@@ -536,6 +781,10 @@ def train_multi_var_vis(max_steps_per_episode=None, output_dir=None):
             agent.step(state, action, reward, next_state, terminated or truncated)
             state = next_state
             episode_reward += reward
+
+            # 定期释放 CUDA 缓存，防止显存碎片化累积
+            if t % 10 == 9:
+                torch.cuda.empty_cache()
             
             if terminated or truncated:
                 break
@@ -560,16 +809,36 @@ def train_multi_var_vis(max_steps_per_episode=None, output_dir=None):
         
         # 绘图
         if i_episode % PLOT_INTERVAL == 0:
-            print(f"\n{'='*40}")
-            print(f"📊 Generating plots at episode {i_episode}...")
+            print(f"\n{'='*60}")
+            print(f"📊 Episode {i_episode}: Generating plots and summary...")
+            print(f"{'='*60}")
+            
+            # 打印最近 PLOT_INTERVAL 个 episode 的汇总
+            summary = logger.get_episode_summary(-1)
+            if summary:
+                print(f"📈 Episode {i_episode} summary:")
+                print(f"   Total Reward: {summary['total_reward']:.3f}")
+                print(f"   r_main_norm: {summary['avg_r_main_norm']:.3f}")
+                print(f"   r_rank_avg: {summary['avg_r_rank_norm']:.3f}")
+                print(f"   r_gain_avg: {summary['avg_r_gain_norm']:.3f}")
+            
             try:
                 plot_reward_curves(logger, os.path.join(PLOT_OUTPUT_DIR, "reward_curves.png"))
                 plot_weight_evolution_by_var(logger, os.path.join(PLOT_OUTPUT_DIR, "weight_evolution.png"))
+                plot_all_reward_components(logger, os.path.join(PLOT_OUTPUT_DIR, "reward_components.png"))
                 save_training_log_csv(logger, PLOT_OUTPUT_DIR)
-                print(f"✅ Plots saved to {PLOT_OUTPUT_DIR}")
+                
+                # 绘制 step 级别的详细图表
+                plot_episode_steps_multi_var(logger, i_episode, PLOT_OUTPUT_DIR)
+                plot_recent_episodes_steps_multi_var(logger, PLOT_OUTPUT_DIR, num_recent=5)
+                save_step_level_csv_multi_var(logger, PLOT_OUTPUT_DIR)
+                
+                print(f"✅ All plots saved to: {PLOT_OUTPUT_DIR}")
             except Exception as e:
-                print(f"⚠️ Plot failed: {e}")
-            print(f"{'='*40}\n")
+                import traceback
+                print(f"⚠️ Failed to update plots: {e}")
+                traceback.print_exc()
+            print(f"{'='*60}\n")
         
         # 评估
         if i_episode % TEST_INTERVAL == 0:
@@ -626,10 +895,21 @@ def train_multi_var_vis(max_steps_per_episode=None, output_dir=None):
     # 最终绘图
     print("\n" + "="*60)
     print("📊 Generating final plots...")
-    plot_reward_curves(logger, os.path.join(PLOT_OUTPUT_DIR, "final_reward_curves.png"))
-    plot_weight_evolution_by_var(logger, os.path.join(PLOT_OUTPUT_DIR, "final_weight_evolution.png"))
-    plot_eval_rmse_by_var(logger, os.path.join(PLOT_OUTPUT_DIR, "final_eval_rmse.png"))
-    save_training_log_csv(logger, PLOT_OUTPUT_DIR)
+    print("="*60)
+    try:
+        plot_reward_curves(logger, os.path.join(PLOT_OUTPUT_DIR, "final_reward_curves.png"))
+        plot_weight_evolution_by_var(logger, os.path.join(PLOT_OUTPUT_DIR, "final_weight_evolution.png"))
+        plot_eval_rmse_by_var(logger, os.path.join(PLOT_OUTPUT_DIR, "final_eval_rmse.png"))
+        plot_all_reward_components(logger, os.path.join(PLOT_OUTPUT_DIR, "final_reward_components.png"))
+        save_training_log_csv(logger, PLOT_OUTPUT_DIR)
+        
+        # 保存最终的 step 级别数据
+        plot_recent_episodes_steps_multi_var(logger, PLOT_OUTPUT_DIR, num_recent=10)
+        save_step_level_csv_multi_var(logger, PLOT_OUTPUT_DIR)
+        
+        print(f"✅ All final plots saved to: {PLOT_OUTPUT_DIR}")
+    except Exception as e:
+        print(f"⚠️ Failed to generate final plots: {e}")
     
     print("\n" + "="*60)
     print("✅ Training complete!")

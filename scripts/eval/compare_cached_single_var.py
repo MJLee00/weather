@@ -9,6 +9,11 @@
 5. 绘制四变量折线图和MSE对比图
 """
 import os
+# Add project root to path
+import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import csv
 import torch
 import numpy as np
@@ -36,9 +41,9 @@ from src.environment import (
 )
 
 # 配置
-OUTPUT_DIR = "./eval_results_cached_vs_single"
-CACHED_MODEL_DIR = "./best_model_cached"
-SINGLE_VAR_MODEL_DIR = "./best_model_single_var"
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/eval_results_cached_vs_single"
+CACHED_MODEL_DIR = "/data/work/wrm/project/weather-main/output_202602/best_model_cached"
+SINGLE_VAR_MODEL_DIR = "/data/work/wrm/project/weather-main/output_202602/best_model_single_var"
 
 # 历史MSE计算的前推时间配置
 MSE_LEAD_HOURS = 48

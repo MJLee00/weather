@@ -17,8 +17,8 @@ import matplotlib.pyplot as plt
 
 # 配置
 VARIABLES = ["t850", "z500", "v925", "u850"]
-DEFAULT_INPUT_DIR = "./output_multi_var_vis_phase2/eval_results"
-DEFAULT_OUTPUT_DIR = "./output_multi_var_vis_phase2/plots"
+DEFAULT_INPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/multi_var_vis_phase2/eval_results"
+DEFAULT_OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/multi_var_vis_phase2/plots"
 
 
 def plot_eval_rmse_by_var(df_summary, save_path):

@@ -1487,6 +1487,10 @@ def train_cached_vis(max_steps_per_episode=None, output_dir=None):
             episode_reward += reward
             episode_weights_sum += action
             episode_steps += 1
+
+            # 定期释放 CUDA 缓存，防止显存碎片化累积
+            if t % 10 == 9:
+                torch.cuda.empty_cache()
             
             if terminated or truncated:
                 break

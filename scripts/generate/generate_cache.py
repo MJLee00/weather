@@ -11,7 +11,11 @@
 """
 
 import os
+# Add project root to path
 import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import numpy as np
 import torch
 from datetime import datetime, timedelta
@@ -46,23 +50,23 @@ from earth2studio.models.px.aurora import VARIABLES as AURORA_VARIABLES
 
 # 模型变量映射
 MODEL_VARIABLES = {
-    "Pangu6": list(PANGU_VARIABLES),
-    "FuXi": list(FUXI_VARIABLES),
+ #   "Pangu6": list(PANGU_VARIABLES),
+ #   "FuXi": list(FUXI_VARIABLES),
     "FengWu": list(FENGWU_VARIABLES),
     "Aurora": list(AURORA_VARIABLES),
 }
 
 # 所有模型需要的变量的并集（转换为列表避免元组相加问题）
 ALL_MODEL_VARIABLES = sorted(list(set(
-    list(PANGU_VARIABLES) + list(FUXI_VARIABLES) + 
+  #  list(PANGU_VARIABLES) + list(FUXI_VARIABLES) + 
     list(FENGWU_VARIABLES) + list(AURORA_VARIABLES)
 )))
 
 # ============================================================
 # 配置
 # ============================================================
-START_DATE = datetime(2015, 1, 1)  # 扩展到2021年12月31日，用于2022年1月的历史数据
-END_DATE = datetime(2022, 1, 1)  # 不包含
+START_DATE = datetime(2022, 1, 1)  # 扩展到2021年12月31日，用于2022年1月的历史数据
+END_DATE = datetime(2022, 12, 31)  # 不包含
 GPU_ID = 0  # 只使用 GPU 0
 CACHE_INTERVAL_HOURS = 6  # 缓存间隔：每6小时缓存一次（0点、6点、12点、18点）
 
@@ -393,7 +397,7 @@ def main():
     print(f"\n📆 Total time points to process: {len(dates)} (every {CACHE_INTERVAL_HOURS}h)")
     
     # 1. 先缓存天气数据（4变量，用于评估）
-    cache_weather_data(dates, device=f"cuda:{GPU_ID}")  # 跳过，已有缓存
+   # cache_weather_data(dates, device=f"cuda:{GPU_ID}")  # 跳过，已有缓存
     
     # 2. 缓存模型输入变量（所有变量，用于推理加速）
     cache_model_input_vars(dates, device=f"cuda:{GPU_ID}")  # 跳过，模型推理时会自动下载

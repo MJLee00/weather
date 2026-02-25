@@ -6,6 +6,11 @@
 2. 无ground truth：使用历史平均MSE或零向量作为model_mses（新方式）
 """
 import os
+# Add project root to path
+import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import torch
 import numpy as np
 from datetime import datetime, timedelta
@@ -23,8 +28,8 @@ from src.config import (
 from src.test_utils import initialize_model_mses, get_model_mses_from_predictions
 
 # 配置
-OUTPUT_DIR = "./eval_results"
-MODEL_LOAD_DIR = "./models" 
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/eval_results"
+MODEL_LOAD_DIR = "/data/work/wrm/project/weather-main/output_202602/models" 
 ROUND_TO_LOAD = 10
 device = torch.device(DEVICE if torch.cuda.is_available() else "cpu")
 

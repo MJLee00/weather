@@ -1,23 +1,30 @@
 #!/usr/bin/env python
 # train_supervised_direct_loss.py
 """
-监督学习版本 - 直接预测Loss版本
+监督学习版本 - 直接预测Loss + 按变量归一化版本
 
-与 train_supervised_multi_var.py 的区别：
-- 原版本：Loss = MSE(predicted_weights, optimal_weights)
-- 本版本：Loss = MSE(weighted_ensemble_prediction, ground_truth)
+特点：
+- 训练输入：归一化（天气数据按变量归一化，历史MSE使用原始值）
+- 训练数据：预测和GT按变量归一化（用于Loss计算）
+- 模型预测：16个权重
+- 加权集成：训练时使用归一化数据，评估时使用原始数据
+- Loss：在归一化尺度计算（各变量权重均衡）
+- RMSE评估：在原尺度计算
 
 模型架构：
-- 输入：四变量当前天气数据 + 四变量历史MSE（16个值：4变量×4模型）
+- 输入：归一化的天气数据 + 原始历史MSE
 - 输出：组合权重（16个权重：4变量×4模型）
-- Loss：MSE loss（加权预测 vs 真实值）
+- Loss：MSE loss（归一化加权预测 vs 归一化真实值）
 
 训练数据：2022年全年
-测试数据：2015年1月1日-10日
-每个epoch评估并可视化
+测试数据：2015年全年36天
 """
 import os
+# Add project root to path
 import sys
+# Add project root to path (scripts/train -> scripts -> project_root)
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import numpy as np
 import torch
 import torch.nn as nn
@@ -37,29 +44,26 @@ from src.config import (
 )
 
 # =========================================================================
-# DataParallel 配置 - GPU 0 和 1 并行
-# =========================================================================
-GPU_IDS = [1]  # 使用的GPU列表
-USE_DATA_PARALLEL = False # 是否使用DataParallel
-
-# =========================================================================
 # 配置
 # =========================================================================
-TRAIN_START_DATE = datetime(2022, 1, 3)
+TRAIN_START_DATE = datetime(2022, 1, 1)
 TRAIN_END_DATE = datetime(2022, 12, 31)
 TEST_TIMES = [datetime(2015, d, 1) for d in range(1, 13)] + [datetime(2015, d, 10) for d in range(1, 13)] + [datetime(2015, d, 20) for d in range(1, 13)]  # 2015-01-01 to 2015-12-20
-  
-BATCH_SIZE = 16  # 减小batch size，因为每个样本的forecasts非常大
+
+BATCH_SIZE = 32
 LEARNING_RATE = 1e-4
-NUM_EPOCHS = 90
-TRAIN_BATCH_SIZE = 16  # DataParallel会将batch分到2个GPU，每个GPU处理4个样本
-ACCUMULATION_STEPS = 4  # 梯度累积步数，有效batch size = 8 * 8 = 64
-VAL_BATCH_SIZE = 10
+NUM_EPOCHS = 60
+TRAIN_BATCH_SIZE = 32
+VAL_BATCH_SIZE = 18
 USE_SUBSET = False  # 如果True，只使用前100个样本进行快速测试
 SHUFFLE_DATA = True  # 是否shuffle数据
 
-# 与原版本不同的输出目录
-OUTPUT_DIR = "./output_supervised_direct_loss"
+# 梯度累积配置
+TOTAL_BATCH_SIZE = 64  # 一次更新的总batch size
+GRADIENT_ACCUMULATION_STEPS = TOTAL_BATCH_SIZE // TRAIN_BATCH_SIZE  # = 2
+
+# 不同的输出目录
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/supervised_direct_loss"
 MODELS_DIR = os.path.join(OUTPUT_DIR, "models")
 EVAL_DIR = os.path.join(OUTPUT_DIR, "eval_results")
 PLOTS_DIR = os.path.join(OUTPUT_DIR, "plots")
@@ -67,6 +71,95 @@ PLOTS_DIR = os.path.join(OUTPUT_DIR, "plots")
 os.makedirs(MODELS_DIR, exist_ok=True)
 os.makedirs(EVAL_DIR, exist_ok=True)
 os.makedirs(PLOTS_DIR, exist_ok=True)
+
+# =========================================================================
+# 归一化函数
+# =========================================================================
+def normalize_by_variable(data, var_axis, eps=1e-8):
+    """
+    按变量归一化数据
+    
+    参数:
+        data: numpy array，形状可以是 (V, H, W) 或 (T, V, H, W) 或 (num_models, T, V, H, W)
+        var_axis: 变量维度的位置
+        eps: 防止除零的小数
+    
+    返回:
+        normalized_data: 归一化后的数据
+        stats: dict，包含每个变量的mean和std
+    """
+    stats = {'mean': [], 'std': []}
+    normalized_data = np.zeros_like(data, dtype=np.float32)
+    
+    num_vars = data.shape[var_axis]
+    
+    for var_idx in range(num_vars):
+        # 根据不同的维度提取变量数据
+        if var_axis == 0:
+            var_data = data[var_idx]
+        elif var_axis == 1:
+            var_data = data[:, var_idx]
+        elif var_axis == 2:
+            var_data = data[:, :, var_idx]
+        else:
+            raise ValueError(f"Unsupported var_axis: {var_axis}")
+        
+        mean = np.mean(var_data)
+        std = np.std(var_data) + eps
+        
+        stats['mean'].append(mean)
+        stats['std'].append(std)
+        
+        # 归一化
+        if var_axis == 0:
+            normalized_data[var_idx] = (data[var_idx] - mean) / std
+        elif var_axis == 1:
+            normalized_data[:, var_idx] = (data[:, var_idx] - mean) / std
+        elif var_axis == 2:
+            normalized_data[:, :, var_idx] = (data[:, :, var_idx] - mean) / std
+    
+    return normalized_data, stats
+
+
+def normalize_by_variable_torch(data, var_axis, eps=1e-8):
+    """
+    按变量归一化数据 (PyTorch版本)
+    
+    参数:
+        data: torch tensor
+        var_axis: 变量维度的位置
+        eps: 防止除零的小数
+    
+    返回:
+        normalized_data: 归一化后的数据
+    """
+    normalized_data = torch.zeros_like(data)
+    num_vars = data.shape[var_axis]
+    
+    for var_idx in range(num_vars):
+        if var_axis == 1:
+            # (B, V, H, W)
+            var_data = data[:, var_idx]
+            mean = var_data.mean()
+            std = var_data.std() + eps
+            normalized_data[:, var_idx] = (data[:, var_idx] - mean) / std
+        elif var_axis == 2:
+            # (B, T, V, H, W) 或 (B, num_models, T, V, H, W) 需要特殊处理
+            var_data = data[:, :, var_idx]
+            mean = var_data.mean()
+            std = var_data.std() + eps
+            normalized_data[:, :, var_idx] = (data[:, :, var_idx] - mean) / std
+        elif var_axis == 3:
+            # (B, num_models, T, V, H, W)
+            var_data = data[:, :, :, var_idx]
+            mean = var_data.mean()
+            std = var_data.std() + eps
+            normalized_data[:, :, :, var_idx] = (data[:, :, :, var_idx] - mean) / std
+        else:
+            raise ValueError(f"Unsupported var_axis: {var_axis}")
+    
+    return normalized_data
+
 
 # =========================================================================
 # 缓存加载函数
@@ -107,12 +200,6 @@ def get_ground_truth_silent(start_time):
 def compute_historical_mses(historical_time):
     """
     计算历史MSE（16个值：4变量×4模型）
-    
-    参数:
-        historical_time: 历史预测的起始时间
-    
-    返回:
-        mses: (NUM_VARIABLES, NUM_BASE_MODELS) - MSE矩阵
     """
     historical_gt = get_ground_truth_silent(historical_time)
     
@@ -126,20 +213,17 @@ def compute_historical_mses(historical_time):
             if forecast_full is None:
                 raise RuntimeError(f"Cache not found for {name} at {historical_time}")
             
-            # 确保时间步数匹配
             if forecast_full.shape[1] > PREDICT_TIME:
                 forecast_full = forecast_full[:, :PREDICT_TIME, :, :, :]
             
             var_f = forecast_full[:, :, var_idx:var_idx+1, :, :]
             var_gt_aligned = var_gt.copy()
             
-            # 时间步维度对齐
             if var_f.shape[1] != var_gt_aligned.shape[1]:
                 min_time_steps = min(var_f.shape[1], var_gt_aligned.shape[1])
                 var_f = var_f[:, :min_time_steps, :, :, :]
                 var_gt_aligned = var_gt_aligned[:, :min_time_steps, :, :, :]
             
-            # 空间维度对齐
             if var_f.shape[3] == 720 and var_gt_aligned.shape[3] == 719:
                 var_f = var_f[:, :, :, :-1, :]
             elif var_f.shape[3] != var_gt_aligned.shape[3]:
@@ -150,21 +234,11 @@ def compute_historical_mses(historical_time):
             mse = np.mean((var_f - var_gt_aligned)**2)
             mses[var_idx, model_idx] = mse
     
-    # 对MSE进行对数变换以压缩范围，避免数值溢出
-    # log(mse + 1) 将 [0, 10^9] 压缩到 [0, ~20]
-    mses = np.log1p(mses)
-    
     return mses
 
 
 def load_forecasts_and_gt(current_time):
-    """
-    加载当前时间点的所有模型预测和GT
-    
-    返回:
-        forecasts: dict {model_name: forecast_array} - 预测数据
-        gt: ground truth - 真实值
-    """
+    """加载当前时间点的所有模型预测和GT"""
     gt = get_ground_truth_silent(current_time)
     
     forecasts = {}
@@ -173,11 +247,9 @@ def load_forecasts_and_gt(current_time):
         if forecast is None:
             raise RuntimeError(f"Cache not found for {name} at {current_time}")
         
-        # 确保时间步数匹配
         if forecast.shape[1] > PREDICT_TIME:
             forecast = forecast[:, :PREDICT_TIME, :, :, :]
         
-        # 空间维度对齐
         if forecast.shape[3] == 720 and gt.shape[3] == 719:
             forecast = forecast[:, :, :, :-1, :]
         
@@ -189,15 +261,14 @@ def load_forecasts_and_gt(current_time):
 # =========================================================================
 # 数据集类
 # =========================================================================
-class WeatherDirectLossDataset(Dataset):
-    """天气权重数据集 - 直接Loss版本"""
+class WeatherNormalizedDataset(Dataset):
+    """天气权重数据集 - 归一化版本"""
     
     def __init__(self, start_date, end_date, mode='train'):
         self.start_date = start_date
         self.end_date = end_date
         self.mode = mode
         
-        # 生成所有时间点
         self.time_points = []
         current = start_date
         TOTAL_LEAD_HOURS = FORECAST_LEAD_TIME_HOURS * PREDICT_TIME
@@ -213,7 +284,7 @@ class WeatherDirectLossDataset(Dataset):
         
         if mode == 'train' and USE_SUBSET:
             self.time_points = self.time_points[:100]
-            print(f"  ⚠️ Using subset: {len(self.time_points)} samples (for quick testing)")
+            print(f"  ⚠️ Using subset: {len(self.time_points)} samples")
     
     def __len__(self):
         return len(self.time_points)
@@ -223,7 +294,6 @@ class WeatherDirectLossDataset(Dataset):
         TOTAL_LEAD_HOURS = FORECAST_LEAD_TIME_HOURS * PREDICT_TIME
         historical_time = current_time - timedelta(hours=TOTAL_LEAD_HOURS)
         
-        # 显示进度
         if idx != self._last_progress_idx:
             progress = (idx + 1) / len(self.time_points) * 100
             if idx % max(1, len(self.time_points) // 10) == 0 or idx == len(self.time_points) - 1:
@@ -248,36 +318,50 @@ class WeatherDirectLossDataset(Dataset):
                 start = diff // 2
                 current_weather = current_weather[:, start:start+TARGET_LAT, :]
             
-            # 2. 计算历史MSE（16个值）
+            # ⭐ 对天气数据按变量归一化（用于模型输入）
+            weather_normalized, _ = normalize_by_variable(current_weather, var_axis=0)
+            
+            # 2. 计算历史MSE（16个值）- 使用原始值
             historical_mses = compute_historical_mses(historical_time)
             historical_mses_flat = historical_mses.flatten()
             
-            # 3. 加载当前时间的所有模型预测和GT（用于计算直接Loss）
+            # 3. 加载当前时间的所有模型预测和GT
             forecasts, gt = load_forecasts_and_gt(current_time)
             
             # 将预测堆叠成tensor: (num_models, T, V, H, W)
             forecasts_list = [forecasts[name] for name in BASE_MODELS]
-            forecasts_stacked = np.stack(forecasts_list, axis=0)  # (4, 1, T, V, H, W)
+            forecasts_stacked = np.stack(forecasts_list, axis=0)
             forecasts_stacked = forecasts_stacked.squeeze(1)  # (4, T, V, H, W)
             
             # GT: (1, T, V, H, W) -> (T, V, H, W)
             gt = gt.squeeze(0)
             
+            # ⭐ 按变量归一化预测和GT（用于训练时的loss计算）
+            # 对forecasts归一化：shape (num_models, T, V, H, W)，var_axis=2
+            forecasts_normalized = np.zeros_like(forecasts_stacked, dtype=np.float32)
+            for var_idx in range(NUM_VARIABLES):
+                var_data = forecasts_stacked[:, :, var_idx, :, :]
+                mean = np.mean(var_data)
+                std = np.std(var_data) + 1e-8
+                forecasts_normalized[:, :, var_idx, :, :] = (var_data - mean) / std
+            
+            # 对GT归一化：shape (T, V, H, W)，var_axis=1
+            gt_normalized, _ = normalize_by_variable(gt, var_axis=1)
+            
             # 转换为tensor
-            current_weather_tensor = torch.from_numpy(current_weather).float()
-            historical_mses_tensor = torch.from_numpy(historical_mses_flat).float()
-            forecasts_tensor = torch.from_numpy(forecasts_stacked).float()
-            gt_tensor = torch.from_numpy(gt).float()
+            weather_normalized_tensor = torch.from_numpy(weather_normalized.astype(np.float32)).float()
+            historical_mses_tensor = torch.from_numpy(historical_mses_flat.astype(np.float32)).float()
+            forecasts_tensor = torch.from_numpy(forecasts_normalized.astype(np.float32)).float()
+            gt_tensor = torch.from_numpy(gt_normalized.astype(np.float32)).float()
             
             return {
-                'weather_data': current_weather_tensor,  # (4, H, W)
-                'historical_mses': historical_mses_tensor,  # (16,)
-                'forecasts': forecasts_tensor,  # (num_models, T, V, H, W)
-                'ground_truth': gt_tensor  # (T, V, H, W)
+                'weather_data': weather_normalized_tensor,  # (4, H, W) - 归一化
+                'historical_mses': historical_mses_tensor,  # (16,) - 原始值
+                'forecasts': forecasts_tensor,  # (num_models, T, V, H, W) - 归一化
+                'ground_truth': gt_tensor  # (T, V, H, W) - 归一化
             }
         except Exception as e:
             print(f"⚠️ Error loading sample {idx} ({current_time}): {e}")
-            # 返回零值
             return {
                 'weather_data': torch.zeros(4, 719, 1440).float(),
                 'historical_mses': torch.zeros(16).float(),
@@ -290,116 +374,27 @@ class WeatherDirectLossDataset(Dataset):
 # 训练函数
 # =========================================================================
 def compute_weighted_ensemble(forecasts, weights):
-    """
-    计算加权集成预测
-    
-    参数:
-        forecasts: (B, num_models, T, V, H, W) - 各模型预测
-        weights: (B, num_vars, num_models) - 每个变量的模型权重
-    
-    返回:
-        ensemble: (B, T, V, H, W) - 加权集成预测
-    """
+    """计算加权集成预测"""
     B, num_models, T, V, H, W = forecasts.shape
-    
-    # 初始化结果
     ensemble = torch.zeros(B, T, V, H, W, device=forecasts.device, dtype=forecasts.dtype)
     
-    # 按变量加权组合
     for var_idx in range(V):
         for model_idx in range(num_models):
-            # weights[:, var_idx, model_idx] shape: (B,)
-            # forecasts[:, model_idx, :, var_idx, :, :] shape: (B, T, H, W)
-            w = weights[:, var_idx, model_idx].view(B, 1, 1, 1)  # (B, 1, 1, 1)
+            w = weights[:, var_idx, model_idx].view(B, 1, 1, 1)
             ensemble[:, :, var_idx, :, :] += w * forecasts[:, model_idx, :, var_idx, :, :]
     
     return ensemble
 
 
-class ActorMultiVarWrapper(nn.Module):
-    """
-    包装模型 - 用于 DataParallel 并行
-    将所有计算（权重预测 + 集成计算 + Loss）都放在 forward 中
-    这样 DataParallel 才能正确地将计算分发到多个 GPU
-    """
-    def __init__(self, base_model):
-        super().__init__()
-        self.base_model = base_model
-        self.mse_criterion = nn.MSELoss(reduction='none')
-    
-    def forward(self, weather_data, historical_mses, forecasts, ground_truth):
-        """
-        参数:
-            weather_data: (B, 4, H, W)
-            historical_mses: (B, 16)
-            forecasts: (B, num_models, T, V, H, W)
-            ground_truth: (B, T, V, H, W)
-        返回:
-            loss: 标量 MSE loss
-            predicted_weights: (B, 16) 用于监控
-        """
-        # 1. 预测权重
-        predicted_weights = self.base_model(weather_data, historical_mses)  # (B, 16)
-        
-        # 2. 将权重reshape为 (B, num_vars, num_models)
-        B = predicted_weights.shape[0]
-        weights = predicted_weights.view(B, NUM_VARIABLES, NUM_BASE_MODELS)
-        
-        # 3. 计算加权集成预测 (向量化版本，避免循环和in-place操作)
-        B, num_models, T, V, H, W = forecasts.shape
-        
-        # 检查输入数据是否有 NaN/Inf（只在第一个batch检查）
-        if not hasattr(self, '_checked_inputs'):
-            self._checked_inputs = True
-            print(f"    weather_data range: [{weather_data.min().item():.4f}, {weather_data.max().item():.4f}]")
-            print(f"    historical_mses range: [{historical_mses.min().item():.4f}, {historical_mses.max().item():.4f}]")
-            print(f"    forecasts range: [{forecasts.min().item():.4f}, {forecasts.max().item():.4f}]")
-            print(f"    ground_truth range: [{ground_truth.min().item():.4f}, {ground_truth.max().item():.4f}]")
-            if torch.isnan(historical_mses).any():
-                print(f"WARNING: historical_mses contains NaN!")
-            if torch.isnan(predicted_weights).any():
-                print(f"WARNING: predicted_weights contains NaN!")
-            print(f"    weights range: [{weights.min().item():.4f}, {weights.max().item():.4f}]")
-        
-        # forecasts: (B, num_models, T, V, H, W) -> (B, V, num_models, T, H, W)
-        forecasts_reordered = forecasts.permute(0, 3, 1, 2, 4, 5)
-        
-        # weights: (B, V, num_models) -> (B, V, num_models, 1, 1, 1)
-        weights_expanded = weights.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-        
-        # 加权求和: (B, V, num_models, T, H, W) * (B, V, num_models, 1, 1, 1) -> sum over num_models
-        weighted = forecasts_reordered * weights_expanded
-        ensemble_reordered = weighted.sum(dim=2)  # (B, V, T, H, W)
-        
-        # 重新排列为 (B, T, V, H, W)
-        ensemble = ensemble_reordered.permute(0, 2, 1, 3, 4)
-        
-        # 4. 计算 MSE Loss
-        loss = self.mse_criterion(ensemble, ground_truth).mean()
-        
-        # 检查loss是否为NaN
-        if torch.isnan(loss) and not hasattr(self, '_nan_warned'):
-            self._nan_warned = True
-            print(f"WARNING: Loss is NaN!")
-            print(f"    ensemble range: [{ensemble.min().item():.4f}, {ensemble.max().item():.4f}]")
-        
-        return loss, predicted_weights
-
-
 def train_epoch(model, dataloader, optimizer, device):
-    """训练一个epoch - 使用直接预测Loss (DataParallel版本) + 梯度累积"""
+    """训练一个epoch - 输入归一化，Loss使用归一化数据（支持梯度累积）"""
     import time
     model.train()
     total_loss = 0.0
     num_batches = 0
-    num_updates = 0  # 实际优化器更新次数
-    
-    # 清理GPU缓存
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        gc.collect()
     
     epoch_start_time = time.time()
+    mse_criterion = nn.MSELoss()
     
     # 梯度累积：在开始时清零梯度
     optimizer.zero_grad()
@@ -409,94 +404,62 @@ def train_epoch(model, dataloader, optimizer, device):
         
         if batch_idx == 0:
             print(f"    Loading first batch...", end="", flush=True)
-            print(f"    梯度累积: {ACCUMULATION_STEPS} 步, 有效batch size = {TRAIN_BATCH_SIZE} x {ACCUMULATION_STEPS} = {TRAIN_BATCH_SIZE * ACCUMULATION_STEPS}")
         
-        # 数据移到主GPU，DataParallel会自动scatter到各GPU
-        # 使用 non_blocking=True 异步传输
-        weather_data = batch['weather_data'].to(device, non_blocking=True)  # (B, 4, H, W)
-        historical_mses = batch['historical_mses'].to(device, non_blocking=True)  # (B, 16)
-        forecasts = batch['forecasts'].to(device, non_blocking=True)  # (B, num_models, T, V, H, W)
-        ground_truth = batch['ground_truth'].to(device, non_blocking=True)  # (B, T, V, H, W)
-        torch.cuda.synchronize()  # 确保数据传输完成
+        # ⭐ 输入数据归一化（天气按变量归一化，MSE原始值）
+        weather_data = batch['weather_data'].to(device)  # (B, 4, H, W) - 归一化
+        historical_mses = batch['historical_mses'].to(device)  # (B, 16) - 原始值
+        # ⭐ 预测和GT使用归一化值（用于加权融合和计算Loss）
+        forecasts = batch['forecasts'].to(device)  # (B, num_models, T, V, H, W) - 归一化
+        ground_truth = batch['ground_truth'].to(device)  # (B, T, V, H, W) - 归一化
         
         if batch_idx == 0:
             load_time = time.time() - batch_start_time
             print(f" Done! (took {load_time:.2f}s)")
             print(f"    Forecasts shape: {forecasts.shape}, GT shape: {ground_truth.shape}")
-            print(f"    Data device: {forecasts.device}")
-            # 打印各GPU的内存使用
-            if torch.cuda.is_available():
-                for i in range(torch.cuda.device_count()):
-                    mem_allocated = torch.cuda.memory_allocated(i) / 1024**3
-                    mem_reserved = torch.cuda.memory_reserved(i) / 1024**3
-                    print(f"    GPU {i} memory: {mem_allocated:.2f}GB allocated, {mem_reserved:.2f}GB reserved")
+            print(f"    Input: normalized | Ensemble & Loss: normalized scale")
+            print(f"    Gradient accumulation: {GRADIENT_ACCUMULATION_STEPS} steps (effective batch size: {TOTAL_BATCH_SIZE})")
             print(f"    Starting training...", end="", flush=True)
         
-        # 前向传播：包装模型会计算权重、集成预测和Loss
-        # DataParallel 会自动将数据和计算分发到多个GPU
-        if batch_idx == 0:
-            print(f"    Model type before forward: {type(model)}")
-            if isinstance(model, nn.DataParallel):
-                print(f"    DataParallel device_ids: {model.device_ids}")
+        # 前向传播：使用归一化输入获取预测的权重
+        predicted_weights = model(weather_data, historical_mses)  # (B, 16)
         
-        loss, predicted_weights = model(weather_data, historical_mses, forecasts, ground_truth)
+        B = predicted_weights.shape[0]
+        weights = predicted_weights.view(B, NUM_VARIABLES, NUM_BASE_MODELS)
         
-        # DataParallel 返回的 loss 是各 GPU loss 的平均
-        if loss.dim() > 0:
-            loss = loss.mean()
+        # ⭐ 使用归一化数据计算加权集成预测
+        ensemble_pred = compute_weighted_ensemble(forecasts, weights)  # (B, T, V, H, W)
         
-        # 梯度累积：loss 除以累积步数，使梯度平均化
-        loss_scaled = loss / ACCUMULATION_STEPS
+        # ⭐ 使用归一化数据计算Loss，除以累积步数进行平均
+        loss = mse_criterion(ensemble_pred, ground_truth) / GRADIENT_ACCUMULATION_STEPS
         
-        # 反向传播（梯度会累积，不清零）
-        loss_scaled.backward()
+        # 反向传播（累积梯度）
+        loss.backward()
         
-        # 记录原始 loss（未缩放）
-        total_loss += loss.item()
-        num_batches += 1
-        
-        # 释放不需要的变量（保留梯度）
-        del weather_data, historical_mses, forecasts, ground_truth, loss, loss_scaled, predicted_weights
-        
-        # 第一个batch后打印GPU内存使用
-        if batch_idx == 0:
-            print(f" Forward done!")
-            if torch.cuda.is_available():
-                print(f"    After forward pass GPU memory:")
-                for i in range(torch.cuda.device_count()):
-                    mem_allocated = torch.cuda.memory_allocated(i) / 1024**3
-                    mem_reserved = torch.cuda.memory_reserved(i) / 1024**3
-                    print(f"    GPU {i} memory: {mem_allocated:.2f}GB allocated, {mem_reserved:.2f}GB reserved")
-        
-        # 梯度累积完成，更新参数
-        if (batch_idx + 1) % ACCUMULATION_STEPS == 0:
+        # 梯度累积：每 GRADIENT_ACCUMULATION_STEPS 步更新一次参数
+        if (batch_idx + 1) % GRADIENT_ACCUMULATION_STEPS == 0:
             optimizer.step()
             optimizer.zero_grad()
-            num_updates += 1
-            
-            # 清理GPU缓存
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            
-            # 打印进度
+        
+        # 记录未缩放的loss用于日志
+        total_loss += loss.item() * GRADIENT_ACCUMULATION_STEPS
+        num_batches += 1
+        
+        if (batch_idx + 1) % 10 == 0:
             elapsed = time.time() - epoch_start_time
-            avg_time_per_update = elapsed / num_updates if num_updates > 0 else elapsed
-            total_updates = len(dataloader) // ACCUMULATION_STEPS
-            remaining_updates = total_updates - num_updates
-            eta = avg_time_per_update * remaining_updates
-            avg_loss = total_loss / num_batches
-            print(f"\n    Update {num_updates}/{total_updates}, Batch {batch_idx + 1}/{len(dataloader)}, "
-                  f"Avg Loss: {avg_loss:.6f}, ETA: {eta/60:.1f}min", flush=True)
+            avg_time_per_batch = elapsed / (batch_idx + 1)
+            remaining_batches = len(dataloader) - (batch_idx + 1)
+            eta = avg_time_per_batch * remaining_batches
+            # 显示实际的更新次数
+            updates = (batch_idx + 1) // GRADIENT_ACCUMULATION_STEPS
+            print(f"\n    Batch {batch_idx + 1}/{len(dataloader)}, Updates: {updates}, Loss: {loss.item() * GRADIENT_ACCUMULATION_STEPS:.6f}, ETA: {eta/60:.1f}min", flush=True)
     
-    # 处理最后不完整的累积周期
-    remaining_steps = num_batches % ACCUMULATION_STEPS
-    if remaining_steps > 0:
+    # 处理最后一个不完整的累积周期（如果有剩余的梯度）
+    if (batch_idx + 1) % GRADIENT_ACCUMULATION_STEPS != 0:
         optimizer.step()
         optimizer.zero_grad()
-        num_updates += 1
-        print(f"\n    Final update (with {remaining_steps}/{ACCUMULATION_STEPS} accumulated steps)")
     
-    print(f"    Epoch complete! Total batches: {num_batches}, Total updates: {num_updates}")
+    if batch_idx == 0:
+        print(" Done!")
     
     return total_loss / num_batches if num_batches > 0 else 0.0
 
@@ -504,16 +467,9 @@ def train_epoch(model, dataloader, optimizer, device):
 def evaluate(model, test_times, device, return_forecasts=False):
     """
     评估模型
+    ⭐ 输入归一化，加权集成和metrics使用原始数据（原尺度）
     """
     model.eval()
-    
-    # 获取基础模型用于推理（处理 DataParallel 和 Wrapper 的情况）
-    eval_model = model
-    if hasattr(model, 'module'):  # DataParallel
-        eval_model = model.module
-    if hasattr(eval_model, 'base_model'):  # ActorMultiVarWrapper
-        eval_model = eval_model.base_model
-    
     results = {}
     
     all_rmses = []
@@ -522,8 +478,10 @@ def evaluate(model, test_times, device, return_forecasts=False):
     all_gts = [] if return_forecasts else None
     
     for name in BASE_MODELS:
-        results[name] = []
-    results['Ensemble'] = []
+        results[name] = []  # 存储整体 RMSE
+        results[f'{name}_var_avg'] = []  # 存储变量平均 RMSE
+    results['Ensemble'] = []  # 集成整体 RMSE
+    results['Ensemble_var_avg'] = []  # 集成变量平均 RMSE
     results['var_rmses'] = {var: [] for var in VARIABLES}
     results['lead_time_rmses'] = {f'lead_{FORECAST_LEAD_TIME_HOURS * (i+1)}h': [] for i in range(PREDICT_TIME)}
     
@@ -542,23 +500,26 @@ def evaluate(model, test_times, device, return_forecasts=False):
             if current_weather.shape[1] == 720:
                 current_weather = current_weather[:, :-1, :]
             
-            # 计算历史MSE
+            # ⭐ 对天气数据按变量归一化（用于模型输入）
+            weather_normalized, _ = normalize_by_variable(current_weather, var_axis=0)
+            
+            # 计算历史MSE - 使用原始值
             historical_mses = compute_historical_mses(historical_time)
             historical_mses_flat = historical_mses.flatten()
             
-            # 预测权重（使用提取的基础模型）
-            weather_tensor = torch.from_numpy(current_weather).float().unsqueeze(0).to(device)
-            mses_tensor = torch.from_numpy(historical_mses_flat).float().unsqueeze(0).to(device)
+            # ⭐ 使用归一化天气数据和原始MSE进行预测
+            weather_tensor = torch.from_numpy(weather_normalized.astype(np.float32)).float().unsqueeze(0).to(device)
+            mses_tensor = torch.from_numpy(historical_mses_flat.astype(np.float32)).float().unsqueeze(0).to(device)
             
-            predicted_weights = eval_model(weather_tensor, mses_tensor)
+            predicted_weights = model(weather_tensor, mses_tensor)
             predicted_weights = predicted_weights.cpu().numpy()[0]
             predicted_weights = predicted_weights.reshape(NUM_VARIABLES, NUM_BASE_MODELS)
             
-            # 归一化
+            # 归一化权重
             for var_idx in range(NUM_VARIABLES):
                 predicted_weights[var_idx] = predicted_weights[var_idx] / (predicted_weights[var_idx].sum() + 1e-8)
             
-            # 计算集成预测
+            # ⭐ 加权集成使用原始数据（不归一化）
             current_gt = get_ground_truth_silent(test_time)
             ensemble_forecast = None
             model_forecasts = {}
@@ -594,15 +555,24 @@ def evaluate(model, test_times, device, return_forecasts=False):
                 if ensemble_forecast is None:
                     ensemble_forecast = np.zeros_like(gt_aligned)
                 
+                # ⭐ 使用原始数据（不归一化）进行加权集成
                 for var_idx in range(NUM_VARIABLES):
                     var_f = forecast_aligned[:, :, var_idx:var_idx+1, :, :]
                     ensemble_forecast[:, :, var_idx:var_idx+1, :, :] += \
                         predicted_weights[var_idx, model_idx] * var_f
                 
+                # 计算整体 RMSE
                 model_rmse = np.sqrt(np.mean((forecast_aligned - gt_aligned)**2))
                 results[name].append(model_rmse)
+                
+                # 计算变量平均 RMSE（与集成模型一致）
+                model_var_rmses = []
+                for var_idx in range(NUM_VARIABLES):
+                    var_rmse = np.sqrt(np.mean((forecast_aligned[:, :, var_idx:var_idx+1, :, :] - 
+                                               gt_aligned[:, :, var_idx:var_idx+1, :, :])**2))
+                    model_var_rmses.append(var_rmse)
+                results[f'{name}_var_avg'].append(np.mean(model_var_rmses))
             
-            # 确保维度匹配
             if ensemble_forecast.shape != current_gt.shape:
                 min_time = min(ensemble_forecast.shape[1], current_gt.shape[1])
                 min_dim = min(ensemble_forecast.shape[3], current_gt.shape[3])
@@ -619,13 +589,15 @@ def evaluate(model, test_times, device, return_forecasts=False):
                         aligned_forecast = aligned_forecast[:, :min_time, :, :min_dim, :]
                     aligned_model_forecasts[name] = aligned_forecast
                 
-                aligned_model_forecasts["Supervised_DirectLoss_Ensemble"] = ensemble_forecast.copy()
+                aligned_model_forecasts["Supervised_Normalized_Ensemble"] = ensemble_forecast.copy()
                 all_forecasts[test_time] = aligned_model_forecasts
                 all_gts.append(current_gt.copy())
             
-            # 计算RMSE
+            # ⭐ RMSE使用原始数据计算
+            # 计算整体 RMSE
             overall_rmse = np.sqrt(np.mean((ensemble_forecast - current_gt)**2))
             
+            # 计算变量平均 RMSE
             var_rmses_list = []
             for var_idx in range(NUM_VARIABLES):
                 var_rmse = np.sqrt(np.mean((ensemble_forecast[:, :, var_idx:var_idx+1, :, :] - 
@@ -633,10 +605,10 @@ def evaluate(model, test_times, device, return_forecasts=False):
                 var_rmses_list.append(var_rmse)
             var_avg_rmse = np.mean(var_rmses_list)
             
-            all_rmses.append(var_avg_rmse)
-            results['Ensemble'].append(var_avg_rmse)
-            results['Ensemble_Overall'] = results.get('Ensemble_Overall', [])
-            results['Ensemble_Overall'].append(overall_rmse)
+            # 统一使用整体 RMSE 作为主要指标
+            all_rmses.append(overall_rmse)
+            results['Ensemble'].append(overall_rmse)  # 整体 RMSE（与其他模型一致）
+            results['Ensemble_var_avg'].append(var_avg_rmse)  # 变量平均 RMSE
             all_weights.append(predicted_weights.copy())
             
             for var_idx, var in enumerate(VARIABLES):
@@ -651,7 +623,7 @@ def evaluate(model, test_times, device, return_forecasts=False):
                                             current_gt[:, t_idx:t_idx+1, :, :, :])**2))
                 results['lead_time_rmses'][lead_key].append(lead_rmse)
     
-    avg_rmse = np.mean(all_rmses) if all_rmses else 0.0
+    avg_rmse = np.mean(all_rmses) if all_rmses else float('inf')
     
     if return_forecasts:
         return results, avg_rmse, all_weights, all_forecasts, all_gts
@@ -680,7 +652,7 @@ def save_evaluation_plot_per_time(all_forecasts, gt, epoch, test_time, output_di
                 rmse = np.sqrt(np.mean((forecast[0][t_idx, v_idx] - gt[0][t_idx, v_idx])**2))
                 rmses.append(rmse)
             
-            if "DirectLoss" in name or "Ensemble" in name:
+            if "Normalized" in name or "Ensemble" in name:
                 ax.plot(LEAD_HOURS[:len(rmses)], rmses, label=name, marker='s', linewidth=3, color='black', zorder=10)
             else:
                 ax.plot(LEAD_HOURS[:len(rmses)], rmses, label=name, marker='o', alpha=0.7, linestyle='--')
@@ -728,7 +700,7 @@ def save_evaluation_csv_per_time(all_forecasts, gt, epoch, test_time, output_dir
 def save_evaluation_summary_plot(results, epoch, save_path):
     """保存评估结果汇总可视化"""
     fig, axes = plt.subplots(2, 2, figsize=(16, 12))
-    fig.suptitle(f'Evaluation Results Summary (Direct Loss) - Epoch {epoch}', fontsize=16, fontweight='bold')
+    fig.suptitle(f'Evaluation Results Summary (Normalized Training, Raw Scale Eval) - Epoch {epoch}', fontsize=16, fontweight='bold')
     
     ax1 = axes[0, 0]
     data_to_plot = [results[name] for name in BASE_MODELS] + [results['Ensemble']]
@@ -774,42 +746,32 @@ def save_evaluation_summary_plot(results, epoch, save_path):
 
 def main():
     print("="*60)
-    print("🚀 Supervised Learning - Direct Prediction Loss Training")
+    print("🚀 Supervised Learning - Direct Loss + Normalized Training")
     print("="*60)
-    print(f"📌 Loss: MSE(weighted_ensemble_prediction, ground_truth)")
-    print(f"   (Not MSE(predicted_weights, optimal_weights))")
+    print(f"📌 特点：")
+    print(f"   - 训练输入：归一化（天气数据按变量归一化，历史MSE原始值）")
+    print(f"   - 训练数据：预测和GT按变量归一化（Loss计算）")
+    print(f"   - 模型输出：16个权重（4变量×4模型）")
+    print(f"   - Loss：在归一化尺度计算（各变量权重均衡）")
+    print(f"   - 评估：使用原始数据计算RMSE")
     print("="*60)
     print(f"Training period: {TRAIN_START_DATE.date()} to {TRAIN_END_DATE.date()}")
     print(f"Test period: {TEST_TIMES[0].date()} to {TEST_TIMES[-1].date()}")
     print(f"Device: {DEVICE}")
-    print(f"Batch size: {BATCH_SIZE}")
+    print(f"Batch size: {TRAIN_BATCH_SIZE} x {GRADIENT_ACCUMULATION_STEPS} = {TOTAL_BATCH_SIZE} (effective)")
+    print(f"Gradient accumulation steps: {GRADIENT_ACCUMULATION_STEPS}")
     print(f"Learning rate: {LEARNING_RATE}")
     print(f"Number of epochs: {NUM_EPOCHS}")
     print(f"Output directory: {OUTPUT_DIR}")
     print("="*60)
     
-    # 设置设备 - DataParallel 需要指定主GPU
-    print(f"\n🖥️ GPU Information:")
-    print(f"   CUDA available: {torch.cuda.is_available()}")
-    if torch.cuda.is_available():
-        print(f"   Number of GPUs: {torch.cuda.device_count()}")
-        for i in range(torch.cuda.device_count()):
-            print(f"   GPU {i}: {torch.cuda.get_device_name(i)}")
+    device = torch.device(DEVICE if torch.cuda.is_available() else "cpu")
     
-    if USE_DATA_PARALLEL and torch.cuda.is_available() and torch.cuda.device_count() >= len(GPU_IDS):
-        device = torch.device(f"cuda:{GPU_IDS[0]}")
-        torch.cuda.set_device(GPU_IDS[0])  # 设置默认GPU
-        print(f"📌 Using DataParallel on GPUs: {GPU_IDS}")
-    else:
-        device = torch.device(DEVICE if torch.cuda.is_available() else "cpu")
-        print(f"⚠️ DataParallel not enabled. Using device: {device}")
-    
-    # 创建数据集
     print("\n📦 Creating datasets...")
-    print("  ⚠️ Note: This version loads full predictions for each sample (more memory intensive)...")
-    train_dataset = WeatherDirectLossDataset(TRAIN_START_DATE, TRAIN_END_DATE, mode='train')
+    print("  ℹ️ Note: 输入数据归一化，预测/GT也归一化用于训练Loss计算...")
+    train_dataset = WeatherNormalizedDataset(TRAIN_START_DATE, TRAIN_END_DATE, mode='train')
     
-    print(f"\n  Testing data loading (this may take a moment)...")
+    print(f"\n  Testing data loading...")
     import time
     start_time = time.time()
     try:
@@ -819,10 +781,16 @@ def main():
         print(f" Done! (took {load_time:.2f}s)")
         print(f"  ✅ Sample loaded successfully!")
         print(f"     Shapes:")
-        print(f"       weather={sample['weather_data'].shape}")
-        print(f"       mses={sample['historical_mses'].shape}")
-        print(f"       forecasts={sample['forecasts'].shape}")
-        print(f"       ground_truth={sample['ground_truth'].shape}")
+        print(f"       weather={sample['weather_data'].shape} (normalized)")
+        print(f"       mses={sample['historical_mses'].shape} (raw)")
+        print(f"       forecasts={sample['forecasts'].shape} (normalized)")
+        print(f"       ground_truth={sample['ground_truth'].shape} (normalized)")
+        
+        # 打印归一化后数据的统计信息（应该接近0均值1标准差）
+        print(f"     Weather data stats (normalized):")
+        for v in range(4):
+            print(f"       Var {v}: mean={sample['weather_data'][v].mean():.4f}, std={sample['weather_data'][v].std():.4f}")
+        
         print(f"     Estimated time for full dataset: {load_time * len(train_dataset) / 60:.1f} minutes")
     except Exception as e:
         print(f"  ❌ Error loading sample: {e}")
@@ -831,50 +799,23 @@ def main():
         return
     
     print(f"\n  Creating DataLoader...")
-    # DataParallel 推荐设置 pin_memory=True 和 num_workers>0
-    use_pin_memory = torch.cuda.is_available()
-    train_loader = DataLoader(
-        train_dataset, 
-        batch_size=TRAIN_BATCH_SIZE, 
-        shuffle=SHUFFLE_DATA, 
-        num_workers=4,  # 多进程加载数据
-        pin_memory=use_pin_memory,  # 加速GPU数据传输
-        drop_last=True  # DataParallel 建议丢弃不完整的batch
-    )
-    print(f"  ✅ DataLoader created (pin_memory={use_pin_memory}, num_workers=4)")
+    train_loader = DataLoader(train_dataset, batch_size=TRAIN_BATCH_SIZE, shuffle=SHUFFLE_DATA, num_workers=0, pin_memory=False)
+    print(f"  ✅ DataLoader created")
     
     print(f"\n✅ Train dataset: {len(train_dataset)} samples")
     print(f"   Number of batches per epoch: {len(train_loader)}")
     
-    # 创建模型
     print("\n🏗️ Creating model...")
-    base_model = ActorMultiVar()
-    print(f"✅ Base model created: {sum(p.numel() for p in base_model.parameters()):,} parameters")
+    model = ActorMultiVar().to(device)
+    print(f"✅ Model created: {sum(p.numel() for p in model.parameters()):,} parameters")
     
-    # 用包装模型包装基础模型（把所有计算放入forward以支持DataParallel）
-    model = ActorMultiVarWrapper(base_model).to(device)
-    print(f"✅ Model wrapped with ActorMultiVarWrapper for DataParallel support")
-    
-    # 使用 DataParallel 包装模型
-    if USE_DATA_PARALLEL and torch.cuda.is_available() and torch.cuda.device_count() >= len(GPU_IDS):
-        model = nn.DataParallel(model, device_ids=GPU_IDS, output_device=GPU_IDS[0])
-        print(f"✅ Model wrapped with DataParallel on GPUs: {GPU_IDS}")
-        print(f"   DataParallel device_ids: {model.device_ids}")
-        print(f"   DataParallel output_device: {model.output_device}")
-        print(f"   Each GPU will process batch_size/{len(GPU_IDS)} = {TRAIN_BATCH_SIZE // len(GPU_IDS)} samples")
-        print(f"   Model type: {type(model)}")
-        print(f"   Is DataParallel: {isinstance(model, nn.DataParallel)}")
-    
-    # 优化器
     optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
     
-    # 训练历史
     train_losses = []
     eval_rmses = []
     best_rmse = float('inf')
     best_epoch = 0
     
-    # 训练循环
     print("\n" + "="*60)
     print("🎯 Starting training...")
     print("="*60)
@@ -888,26 +829,26 @@ def main():
         
         print(f"\n  Train Loss: {train_loss:.6f}")
         
-        # 评估
         if epoch % 1 == 0:
             print(f"  Evaluating...")
             results, avg_rmse, weights, all_forecasts, all_gts = evaluate(model, TEST_TIMES, device, return_forecasts=True)
             eval_rmses.append(avg_rmse)
             
-            avg_var_rmse = avg_rmse
-            avg_overall_rmse = np.mean(results.get('Ensemble_Overall', [0.0])) if results.get('Ensemble_Overall') else 0.0
+            avg_overall_rmse = avg_rmse  # 现在使用整体 RMSE 作为主要指标
+            avg_var_rmse = np.mean(results.get('Ensemble_var_avg', [0.0])) if results.get('Ensemble_var_avg') else 0.0
             
+            print(f"  Average Overall RMSE: {avg_overall_rmse:.6f} (整体，所有模型统一使用)")
             print(f"  Average Var RMSE: {avg_var_rmse:.6f} (变量平均)")
-            print(f"  Average Overall RMSE: {avg_overall_rmse:.6f} (整体)")
-            print(f"  Model RMSEs:")
+            print(f"  Model RMSEs (Overall / Var Avg):")
             for name in BASE_MODELS:
-                print(f"    {name}: {np.mean(results[name]):.6f}")
-            print(f"    Ensemble (Var Avg): {avg_var_rmse:.6f}")
+                overall = np.mean(results[name])
+                var_avg = np.mean(results[f'{name}_var_avg'])
+                print(f"    {name}: {overall:.6f} / {var_avg:.6f}")
+            print(f"    Ensemble: {avg_overall_rmse:.6f} / {avg_var_rmse:.6f}")
             print(f"  Variable RMSEs:")
             for var in VARIABLES:
                 print(f"    {var}: {np.mean(results['var_rmses'][var]):.6f}")
             
-            # 保存详细评估结果
             if all_forecasts is not None and all_gts is not None:
                 print(f"  Saving detailed evaluation results...")
                 for idx, test_time in enumerate(TEST_TIMES):
@@ -936,7 +877,6 @@ def main():
             
             save_evaluation_summary_plot(results, epoch, os.path.join(PLOTS_DIR, f"eval_summary_epoch_{epoch}.png"))
             
-            # 保存metrics CSV
             metrics_csv_path = os.path.join(EVAL_DIR, f"metrics_epoch_{epoch}.csv")
             with open(metrics_csv_path, 'w', newline='') as f:
                 writer = csv.writer(f)
@@ -967,23 +907,63 @@ def main():
                 del all_gts
             gc.collect()
             
-            if avg_rmse < best_rmse:
+            if avg_rmse < best_rmse and avg_rmse != float('inf'):
                 best_rmse = avg_rmse
                 best_epoch = epoch
-                # 保存模型时处理 DataParallel 和 Wrapper 的情况，只保存基础模型
-                model_to_save = model.module if hasattr(model, 'module') else model
-                if hasattr(model_to_save, 'base_model'):  # ActorMultiVarWrapper
-                    model_to_save = model_to_save.base_model
-                torch.save(model_to_save.state_dict(), os.path.join(MODELS_DIR, "best_model.pth"))
-                print(f"  🏆 New best model! RMSE: {best_rmse:.6f}")
+                best_model_path = os.path.join(MODELS_DIR, "best_model.pth")
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'best_rmse': best_rmse,
+                    'train_loss': train_loss,
+                }, best_model_path)
+                print(f"  🏆 New best model! Epoch: {best_epoch}, RMSE: {best_rmse:.6f}")
+                print(f"     Saved to: {best_model_path}")
+                
+                # 保存最佳 RMSE 数据记录
+                best_rmse_csv_path = os.path.join(EVAL_DIR, "best_rmse_record.csv")
+                with open(best_rmse_csv_path, 'w', newline='') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['Model', 'Overall_RMSE', 'Var_Avg_RMSE'])
+                    for name in BASE_MODELS:
+                        overall = np.mean(results[name])
+                        var_avg = np.mean(results[f'{name}_var_avg'])
+                        writer.writerow([name, f"{overall:.6f}", f"{var_avg:.6f}"])
+                    writer.writerow(['Ensemble', f"{avg_overall_rmse:.6f}", f"{avg_var_rmse:.6f}"])
+                    writer.writerow([])
+                    writer.writerow(['Best_Epoch', epoch, ''])
+                    writer.writerow(['Best_Overall_RMSE', f"{best_rmse:.6f}", ''])
+                    writer.writerow(['Train_Loss', f"{train_loss:.6f}", ''])
+                    writer.writerow([])
+                    writer.writerow(['Variable', 'RMSE', ''])
+                    for var in VARIABLES:
+                        var_rmse = np.mean(results['var_rmses'][var])
+                        writer.writerow([var, f"{var_rmse:.6f}", ''])
+                print(f"     📊 Best RMSE record saved: {best_rmse_csv_path}")
         
         if epoch % 10 == 0:
-            model_to_save = model.module if hasattr(model, 'module') else model
-            if hasattr(model_to_save, 'base_model'):  # ActorMultiVarWrapper
-                model_to_save = model_to_save.base_model
-            torch.save(model_to_save.state_dict(), os.path.join(MODELS_DIR, f"checkpoint_epoch_{epoch}.pth"))
+            checkpoint_path = os.path.join(MODELS_DIR, f"checkpoint_epoch_{epoch}.pth")
+            torch.save({
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'best_rmse': best_rmse,
+                'train_loss': train_loss,
+            }, checkpoint_path)
+            print(f"  💾 Checkpoint saved: {checkpoint_path}")
     
-    # 保存训练历史
+    # 保存最后一个 epoch 的模型
+    last_model_path = os.path.join(MODELS_DIR, "last_model.pth")
+    torch.save({
+        'epoch': NUM_EPOCHS,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'best_rmse': best_rmse,
+        'train_loss': train_losses[-1] if train_losses else 0.0,
+    }, last_model_path)
+    print(f"\n💾 Last epoch model saved: {last_model_path}")
+    
     print("\n" + "="*60)
     print("💾 Saving training history...")
     print("="*60)
@@ -993,8 +973,8 @@ def main():
     plt.subplot(1, 2, 1)
     plt.plot(train_losses, 'b-', linewidth=2)
     plt.xlabel('Epoch', fontsize=12)
-    plt.ylabel('Train Loss (Direct MSE)', fontsize=12)
-    plt.title('Training Loss', fontsize=14)
+    plt.ylabel('Train Loss (Normalized MSE)', fontsize=12)
+    plt.title('Training Loss (归一化尺度)', fontsize=14)
     plt.grid(True, alpha=0.3)
     
     plt.subplot(1, 2, 2)
@@ -1019,6 +999,8 @@ def main():
     
     print(f"✅ Training complete!")
     print(f"🏆 Best model: Epoch {best_epoch}, RMSE: {best_rmse:.6f}")
+    print(f"   Best model path: {os.path.join(MODELS_DIR, 'best_model.pth')}")
+    print(f"   Last model path: {last_model_path}")
     print(f"📊 Results saved to: {OUTPUT_DIR}")
 
 

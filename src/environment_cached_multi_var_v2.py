@@ -190,15 +190,27 @@ class WeatherEnvCachedMultiVar(gym.Env):
         return {"weather_data": weather_data, "model_mses": mses}
 
     def reset(self, seed=None, options=None):
-        """重置环境到起始点"""
+        """重置环境到起始点，随机选择一个起始时间"""
         super().reset(seed=seed)
         
-        self.current_time = self.start_date 
+        # 计算日期范围内的总天数
+        total_days = (self.end_date - self.start_date).days
+        # 随机选择一个起始日期（确保有足够的时间进行预测）
+        max_start_day = max(0, total_days - MAX_STEPS_PER_EPISODE)
+        if max_start_day > 0:
+            random_day = int(self.np_random.integers(0, max_start_day + 1))
+        else:
+            random_day = 0
+        
+        self.current_time = self.start_date + timedelta(days=random_day)
         self.step_count = 0
         
         initial_mses = np.zeros(TOTAL_WEIGHTS, dtype=np.float32)
         observation = self._get_observation(self.current_time, initial_mses)
-        info = {}
+        info = {
+            "start_time": self.current_time,
+            "current_time": self.current_time
+        }
         
         return observation, info
         

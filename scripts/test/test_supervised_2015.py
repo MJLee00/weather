@@ -4,7 +4,11 @@
 测试监督学习模型在2015年每月1号、10号、20号的效果
 """
 import os
+# Add project root to path
 import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import numpy as np
 import torch
 import torch.nn as nn
@@ -23,8 +27,8 @@ from src.config import (
 # =========================================================================
 # 配置
 # =========================================================================
-MODEL_PATH = "./output_supervised_multi_var/models/best_model.pth"
-OUTPUT_DIR = "./output_supervised_test_2015"
+MODEL_PATH = "/data/work/wrm/project/weather-main/output_202602/supervised_multi_var/models/best_model.pth"
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/supervised_test_2015"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 # 生成测试时间点：2015年每月1号、10号、20号

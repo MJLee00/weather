@@ -20,6 +20,11 @@
 - 用权重融合 start_time=2022-01-03 00:00 的预测
 """
 import os
+# Add project root to path
+import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import csv
 import torch
 import numpy as np
@@ -45,8 +50,8 @@ from src.environment import (
 )
 
 # 配置
-OUTPUT_DIR = "./eval_results"
-MODEL_LOAD_DIR = "./best_model_cached"  # 与 test_compare_single_multi.py 对齐
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/eval_results"
+MODEL_LOAD_DIR = "/data/work/wrm/project/weather-main/output_202602/best_model_cached"  # 与 test_compare_single_multi.py 对齐
 ROUND_TO_LOAD = 'best'
 LEAD_HOURS = [FORECAST_LEAD_TIME_HOURS * (i + 1) for i in range(PREDICT_TIME)]
 TOTAL_LEAD_HOURS = FORECAST_LEAD_TIME_HOURS * PREDICT_TIME  # 总预测时间跨度

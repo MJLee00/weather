@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 2015年测试数据缓存生成脚本
-- 生成2015年每月1号和15号的缓存数据（共24个时间点）
+- 生成2015年每月1号、10号、20号的缓存数据（共36个测试时间点）
 - 包括天气数据（Ground Truth）和模型预测缓存
+- 天气数据缓存覆盖所有需要的时间点（含6h/12h/18h间隔）
 - 支持断点续传（自动跳过已缓存的数据）
 
 使用方法:
@@ -10,7 +11,11 @@
 """
 
 import os
+# Add project root to path
 import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import numpy as np
 import torch
 from datetime import datetime, timedelta
@@ -45,9 +50,9 @@ from src.environment_cached import (
 # 2015年每月1号和15号作为测试时间点
 TEST_TIMES_2015 = []
 for month in range(1, 13):
-    TEST_TIMES_2015.append(datetime(2021, month, 1))
-    TEST_TIMES_2015.append(datetime(2021, month, 10))
-    TEST_TIMES_2015.append(datetime(2021, month, 20))
+    TEST_TIMES_2015.append(datetime(2015, month, 1))
+    TEST_TIMES_2015.append(datetime(2015, month, 10))
+    TEST_TIMES_2015.append(datetime(2015, month, 20))
 
 GPU_ID = 0  # 使用的 GPU
 
@@ -69,7 +74,7 @@ def check_prediction_cache_exists(model_name, date):
 
 def get_all_required_weather_times(test_times):
     """
-    获取所有需要的天气数据时间点
+    获取所有需要的天气数据时间点（仅保留00点整点数据）
     包括：测试时间点、历史时间点、以及预测未来时间点
     """
     TOTAL_LEAD_HOURS = FORECAST_LEAD_TIME_HOURS * PREDICT_TIME

@@ -19,7 +19,11 @@
 测试数据：2015年1月1日-10日
 """
 import os
+# Add project root to path
 import sys
+# Add project root to path (scripts/train -> scripts -> project_root)
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import numpy as np
 import torch
 import torch.nn as nn
@@ -54,7 +58,7 @@ USE_SUBSET = False  # 如果True，只使用前100个样本进行快速测试
 SHUFFLE_DATA = True  # 是否shuffle数据
 
 # 不同的输出目录
-OUTPUT_DIR = "./output_supervised_direct_loss_normalized"
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/supervised_direct_loss_normalized"
 MODELS_DIR = os.path.join(OUTPUT_DIR, "models")
 EVAL_DIR = os.path.join(OUTPUT_DIR, "eval_results")
 PLOTS_DIR = os.path.join(OUTPUT_DIR, "plots")

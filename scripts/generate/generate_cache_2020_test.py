@@ -4,7 +4,11 @@
 """
 
 import os
+# Add project root to path
 import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import numpy as np
 import torch
 from datetime import datetime, timedelta

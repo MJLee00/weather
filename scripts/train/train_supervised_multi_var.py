@@ -18,7 +18,11 @@
 - 评估时：使用当前时间的预测和GT计算RMSE（这是合理的，因为评估时GT是已知的）
 """
 import os
+# Add project root to path
 import sys
+# Add project root to path (scripts/train -> scripts -> project_root)
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import numpy as np
 import torch
 import torch.nn as nn
@@ -52,7 +56,7 @@ VAL_BATCH_SIZE = 10
 USE_SUBSET = False  # 如果True，只使用前100个样本进行快速测试
 SHUFFLE_DATA = True  # 是否shuffle数据（False可以加快第一个epoch的加载速度）
 
-OUTPUT_DIR = "./output_supervised_multi_var"
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/supervised_multi_var"
 MODELS_DIR = os.path.join(OUTPUT_DIR, "models")
 EVAL_DIR = os.path.join(OUTPUT_DIR, "eval_results")
 PLOTS_DIR = os.path.join(OUTPUT_DIR, "plots")

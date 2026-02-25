@@ -1,4 +1,9 @@
 import os
+# Add project root to path
+import sys
+# Add project root to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
 import csv
 import torch
 import numpy as np
@@ -21,8 +26,8 @@ from src.config import (
 # ------------------------------------------------------------
 # 路径与全局配置
 # ------------------------------------------------------------
-OUTPUT_DIR = "./eval_results"
-MODEL_LOAD_DIR = "./models" 
+OUTPUT_DIR = "/data/work/wrm/project/weather-main/output_202602/eval_results"
+MODEL_LOAD_DIR = "/data/work/wrm/project/weather-main/output_202602/models" 
 ROUND_TO_LOAD = 10
 LEAD_HOURS = [FORECAST_LEAD_TIME_HOURS * (i + 1) for i in range(PREDICT_TIME)]
 

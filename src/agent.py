@@ -152,27 +152,46 @@ class DDPGAgent:
             target_Q = self.critic_target(next_weather, next_mses, next_actions)
             target_Q = rewards + (GAMMA * target_Q * (1 - dones))
 
+        # 目标 Q 已经算完：尽早释放 next_* 大张量，降低显存峰值
+        # （后续 critic/actor 更新只需要 weather/mses）
+        del next_weather, next_mses, next_actions
+
         current_Q = self.critic(weather, mses, actions)
         critic_loss = F.mse_loss(current_Q, target_Q)
 
-        self.critic_optimizer.zero_grad()
+        # set_to_none=True 通常能略降显存/加速（不改变数学结果）
+        self.critic_optimizer.zero_grad(set_to_none=True)
         critic_loss.backward()
         self.critic_optimizer.step()
 
-        # --- 更新Actor ---
-        actor_loss = -self.critic(weather, mses, self.actor(weather, mses)).mean()
+        # critic 更新后：actions/target_Q/rewards/dones 已不再需要，尽早释放
+        del actions, rewards, dones, target_Q, current_Q, critic_loss
 
-        self.actor_optimizer.zero_grad()
+        # --- 更新Actor ---
+        # actor 更新只需要 critic 对 action 的梯度，不需要 critic 参数梯度：
+        # 临时冻结 critic 参数，减少梯度/缓存开销（不影响对 actor 的梯度）
+        critic_params = tuple(self.critic.parameters())
+        critic_requires_grad = [p.requires_grad for p in critic_params]
+        for p in critic_params:
+            p.requires_grad_(False)
+
+        actor_actions = self.actor(weather, mses)
+        actor_loss = -self.critic(weather, mses, actor_actions).mean()
+
+        self.actor_optimizer.zero_grad(set_to_none=True)
         actor_loss.backward()
         self.actor_optimizer.step()
+
+        # 恢复 critic 参数梯度开关
+        for p, rg in zip(critic_params, critic_requires_grad):
+            p.requires_grad_(rg)
 
         # --- 软更新目标网络 ---
         self._soft_update(self.critic, self.critic_target, TAU)
         self._soft_update(self.actor, self.actor_target, TAU)
         
         # --- 清理采样数据以释放 GPU 显存 ---
-        del weather, mses, actions, rewards, next_weather, next_mses, dones
-        del next_actions, target_Q, current_Q, critic_loss, actor_loss
+        del weather, mses, actor_actions, actor_loss
         torch.cuda.empty_cache()
 
     def _soft_update(self, local_model, target_model, tau):
