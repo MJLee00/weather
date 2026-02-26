@@ -100,3 +100,62 @@ TwoStageActor
 2. **通道合并**: Stage1/Stage2 均在通道维合并所有变量（V*(1+M) 与 V*(M+C)），一次前向，无逐变量循环。
 3. **Dirichlet 浓度**: 输出 softplus+ε 保证浓度为正，归一化后作为权重用于加权融合。
 4. **空间感知**: 全程保持 H×W 空间分辨率，权重是逐像素的而非全局标量。
+
+---
+
+## 实现变体与脚本对照
+
+| 脚本 | TwoStageActor 输出 | 说明 |
+|------|-------------------|------|
+| `train_supervised_actor_6h_two_stage.py` | 单路 concentration (B,V,M,H,W) | 监督学习，直接 MSE 损失 |
+| `train_ppo_from_supervised_actor_frozen_critic.py` | 双路 full_conc + coarse_map | PPO：coarse 用于策略采样，full 用于监督 MSE |
+| `trian_ppo_vfull.py` | 单路 concentration (B,V,M,H,W) | PPO：全分辨率用于策略+监督，无 coarse 池化 |
+
+---
+
+## 数值稳定性（NaN 防护）
+
+PPO 训练中若缓存数据含 NaN/Inf 或 `exp(log_prob-old_log_prob)` 溢出，会导致 Dirichlet concentration 变为 NaN。`trian_ppo_vfull.py` 与部分监督脚本中已增加防护：
+
+### Stage2WeightNet 输出防护
+
+```python
+# 代码位置：trian_ppo_vfull.py Stage2WeightNet.forward
+logits = torch.nan_to_num(logits, nan=0.0, posinf=20.0, neginf=-20.0).clamp(-20.0, 20.0)
+concentration = F.softplus(logits) + self.min_concentration
+concentration = torch.nan_to_num(concentration, nan=min_conc, posinf=1e3, neginf=min_conc).clamp(min=min_conc, max=1e3)
+```
+
+### 缓存输入清洗
+
+- `compute_historical_mses_24h_map`: 对 `var_f - var_gt` 与 `mse_map` 做 `nan_to_num`，MSE 上限 1e6
+- `_load_forecasts_for_time` / `_get_observation`: 对 weather、mses_map、forecasts 做 `nan_to_num` 与范围裁剪
+
+### PPO 更新中的 ratio 防溢出
+
+```python
+# 避免 exp(log_probs - old_log_probs) 在差值过大时溢出
+log_ratio = (log_probs - old_log_probs[batch_idx]).clamp(-20.0, 20.0)
+ratio = torch.exp(log_ratio)
+```
+
+### Dirichlet 构造前兜底
+
+```python
+# _get_dist: 若 concentration 含非有限值，替换并 clamp_min(1e-6) 后再构造 Dirichlet
+if not torch.isfinite(flat_concentration).all():
+    flat_concentration = torch.nan_to_num(flat_concentration, ...)
+flat_concentration = flat_concentration.clamp_min(1e-6)
+dist = Dirichlet(flat_concentration)
+```
+
+---
+
+## 超参与可调项
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| stage1_channels | 24 | Stage1 每变量特征通道数 C |
+| stage1_hidden | 8 | Stage1 中间卷积通道 |
+| stage2_hidden | 32 | Stage2 中间卷积通道 |
+| min_concentration | 0.01 | Dirichlet 最小浓度，保证数值稳定 |

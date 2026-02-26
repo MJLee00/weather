@@ -1,12 +1,13 @@
 # PPO 双阶段 Actor + 冻结 Critic 训练说明
 
-本文档结合代码实现，详细介绍以下三个脚本/模型的设计与训练流程：
+本文档结合代码实现，详细介绍以下脚本/模型的设计与训练流程：
 
-- `scripts/train/train_ppo_from_supervised_actor_frozen_critic.py`：PPO 训练（Actor 两路输出 + 冻结 Critic）
+- `scripts/train/train_ppo_from_supervised_actor_frozen_critic.py`：PPO 训练（Actor 两路输出 full+coarse + 冻结 Critic）
+- `scripts/train/trian_ppo_vfull.py`：PPO 训练（Actor 单路全分辨率 + 冻结 Critic + NaN 稳定性增强）
 - `scripts/train/train_supervised_actor_6h_two_stage.py`：两阶段 Actor 的监督训练
 - `main_offline_pretrain_critic_only.py`：Critic 离线预训练
 
-同时补充核心网络结构与数据/缓存对齐逻辑，便于复现实验或调整方案。
+同时补充核心网络结构、数据/缓存对齐逻辑与数值稳定性处理，便于复现实验或调整方案。
 
 ---
 
@@ -56,7 +57,7 @@
 4. 输出形状：`(V, M, H, W)`，即每变量、每模型一张 MSE 空间图
 
 ```python
-# 代码位置：train_ppo_from_supervised_actor_frozen_critic.py 第 113-156 行
+# 代码位置：train_ppo_from_supervised_actor_frozen_critic.py / trian_ppo_vfull.py
 def compute_historical_mses_24h_map(historical_time):
     historical_gt = get_ground_truth_24h_silent(historical_time)
     # 对每个模型、每个变量：
@@ -322,10 +323,20 @@ q_net: Linear(320 → 256) → LN → ReLU → Dropout
 - 由 `AvgPool2d(kernel=(50,25), stride=(50,25), ceil_mode=True)` 对全分辨率 concentration 池化得到
 - 用于 PPO 策略分布采样；reward 计算前通过 patch 重复填充扩展为全分辨率
 
-### 5.2 Actor 两路输出（全图 + coarse）
+### 5.2 PPO 脚本变体：train_ppo（coarse） vs trian_ppo_vfull（全分辨率）
+
+| 特性 | train_ppo_from_supervised_actor_frozen_critic | trian_ppo_vfull |
+|------|----------------------------------------------|----------------|
+| Actor 输出 | full_conc + coarse_map 双路 | 单路 concentration |
+| 策略采样 | coarse 池化后 Dirichlet | 全分辨率 Dirichlet |
+| 监督 MSE | full_conc 加权 | 同 concentration 加权 |
+| 动作空间 | (V, M, ceil(H/50), ceil(W/25)) | (V, M, H, W) |
+| NaN 防护 | 无 | 有（见 5.7 节） |
+
+### 5.2a Actor 两路输出（train_ppo：全图 + coarse）
 
 ```python
-# 代码位置：train_ppo_from_supervised_actor_frozen_critic.py 第 261-294 行
+# 代码位置：train_ppo_from_supervised_actor_frozen_critic.py 第 261-307 行
 class TwoStageActor(nn.Module):
     def __init__(self, ..., coarse_pool_hw=(50, 25)):
         self.stage1 = Stage1FeatureNet(...)
@@ -348,6 +359,20 @@ class TwoStageActor(nn.Module):
 
 - **全分辨率 map**：用于监督 MSE（ensemble vs GT）
 - **Coarse map**：用于 Dirichlet 采样、PPO 策略与 reward
+
+### 5.2b Actor 单路全分辨率（trian_ppo_vfull）
+
+```python
+# 代码位置：trian_ppo_vfull.py
+class TwoStageActor(nn.Module):
+    def forward(self, weather_data, model_mses, forecasts):
+        var_features = self.stage1(weather_data, model_mses)
+        concentration_map = self.stage2(var_features, forecasts)  # (B,V,M,H,W)
+        return concentration_map  # 单路，策略与监督均用全分辨率
+```
+
+- 无 coarse 池化，策略分布与监督 MSE 均基于全分辨率 concentration
+- Stage2 输出含 NaN 防护（见 5.7）
 
 ### 5.3 策略分布与动作采样
 
@@ -422,20 +447,42 @@ value = critic(weather_data, model_mses_flat, action_flat)
 - 输出整体 RMSE + 各变量 RMSE
 - 写入 `logs/eval_rmse_2015.csv`，`failed_times` 记录缓存缺失导致的跳过样本数
 
+### 5.7 数值稳定性与 NaN 防护（trian_ppo_vfull）
+
+PPO 训练中 Dirichlet concentration 若出现 NaN，会触发 `ValueError`。常见原因：
+
+1. **缓存输入含 NaN/Inf**：forecast 或 GT 异常，导致 MSE map / 观测异常
+2. **`exp(log_probs - old_log_probs)` 溢出**：差值过大时 `exp` 产生 Inf，梯度传播导致参数 NaN
+
+`trian_ppo_vfull.py` 已实现以下防护：
+
+| 位置 | 措施 |
+|------|------|
+| `compute_historical_mses_24h_map` | `var_f-var_gt` 与 `mse_map` 做 `nan_to_num`，MSE 上限 1e6 |
+| `_load_forecasts_for_time` / `_get_observation` | weather、mses_map、forecasts 做 `nan_to_num` 与范围裁剪 |
+| `Stage2WeightNet.forward` | logits clamp(-20,20)，concentration `nan_to_num` + clamp(min_conc, 1e3) |
+| `_get_dist` | 检测非有限值并替换，`clamp_min(1e-6)` 后再构造 Dirichlet |
+| PPO 更新 `ratio` | `log_ratio = (log_probs - old_log_probs).clamp(-20, 20)` 再 `exp` |
+
+详见 `actor_6h_two_stage_architecture.md` 中「数值稳定性」一节。
+
 ---
 
 ## 6. 关键超参与可调参数
 
-### PPO 脚本 (`train_ppo_from_supervised_actor_frozen_critic.py`)
+### PPO 脚本
 
-| 参数 | 默认 | 说明 |
-|------|------|------|
-| --minibatch-size | 64 | PPO minibatch |
-| --grad-accum-steps | 1 | 梯度累积步数，OOM 时自动升高 |
-| --sup-loss-weight | 1.0 | 监督 MSE 损失权重 |
-| --eval-interval | 5 | 每 N 个 episode 评估一次 |
-| --max-steps | 4 | 每 episode 步数 |
-| --actor-lr | 1e-4 | Actor 学习率 |
+| 参数 | train_ppo | trian_ppo_vfull | 说明 |
+|------|-----------|-----------------|------|
+| --minibatch-size | 64 | 64 | PPO minibatch |
+| --grad-accum-steps | 1 | 1 | 梯度累积步数，OOM 时自动升高 |
+| --sup-loss-weight | 1.0 | 1.0 | 监督 MSE 损失权重 |
+| --eval-interval | 5 | 5 | 每 N 个 episode 评估一次 |
+| --max-steps | 4 | 4 | 每 episode 步数 |
+| --actor-lr | 1e-4 | 1e-4 | Actor 学习率 |
+| --min-concentration | 0.01 | 0.01 | Dirichlet 最小浓度 |
+
+注：`trian_ppo_vfull` 使用全分辨率策略，且内置 NaN 防护。
 
 ### 监督训练脚本 (`train_supervised_actor_6h_two_stage.py`)
 
@@ -461,9 +508,9 @@ value = critic(weather_data, model_mses_flat, action_flat)
 
 | 脚本 | 输出 |
 |------|------|
-| PPO | `logs/train_rewards.csv`、`logs/eval_rmse_2015.csv`、`models/ppo_actor_multi_var_*.pth` |
-| 监督 | `logs/eval_metrics.csv`、`logs/best_eval_metrics.csv`、`models/best_actor.pth` |
-| Critic | `models/critic_pretrained_best.pth` |
+| PPO (train_ppo / trian_ppo_vfull) | `logs/train_rewards.csv`、`logs/eval_rmse_2015.csv`、`models/ppo_actor_multi_var_*.pth` |
+| 监督 (train_supervised_actor_6h_two_stage) | `logs/eval_metrics.csv`、`logs/best_eval_metrics.csv`、`models/best_actor.pth` |
+| Critic (main_offline_pretrain_critic_only) | `models/critic_pretrained_best.pth` |
 
 ---
 
@@ -473,3 +520,4 @@ value = critic(weather_data, model_mses_flat, action_flat)
 - OOM 时优先加大 `--grad-accum-steps`
 - 缓存缺失会导致评估样本跳过，可通过 `eval_rmse_2015.csv` 的 `failed_times` 观察
 - 监督与 PPO 的 `compute_historical_mses_24h_map` 逻辑一致，确保数据对齐
+- 若出现 Dirichlet concentration NaN，优先使用 `trian_ppo_vfull.py`（含 NaN 防护），或检查缓存数据是否含 NaN/Inf

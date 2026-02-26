@@ -156,7 +156,10 @@ def compute_historical_mses_24h_map(historical_time):
                 var_f = var_f[:, :, :, :, :min_dim]
                 var_gt = var_gt[:, :, :, :, :min_dim]
 
-            mse_map = np.mean((var_f - var_gt) ** 2, axis=1)
+            # Cached arrays can occasionally contain NaN/Inf; sanitize to keep PPO numerically stable.
+            diff = np.nan_to_num(var_f - var_gt, nan=0.0, posinf=0.0, neginf=0.0)
+            mse_map = np.mean(diff ** 2, axis=1)
+            mse_map = np.nan_to_num(mse_map, nan=0.0, posinf=1e6, neginf=0.0)
             mse_map = mse_map.squeeze(0).squeeze(0)
             mses[var_idx][model_idx] = mse_map.astype(np.float32)
 
@@ -265,7 +268,12 @@ class Stage2WeightNet(nn.Module):
         x = torch.cat([forecasts_v, var_features], dim=2)
         x = x.view(batch_size, NUM_VARIABLES * (NUM_BASE_MODELS + var_features.size(2)), height, width)
         logits = self.shared_net(x)
+        # Keep logits/concentration finite to avoid Dirichlet parameter NaNs.
+        logits = torch.nan_to_num(logits, nan=0.0, posinf=20.0, neginf=-20.0).clamp(-20.0, 20.0)
         concentration = F.softplus(logits) + self.min_concentration
+        concentration = torch.nan_to_num(
+            concentration, nan=self.min_concentration, posinf=1e3, neginf=self.min_concentration
+        ).clamp(min=self.min_concentration, max=1e3)
         return concentration.view(batch_size, NUM_VARIABLES, NUM_BASE_MODELS, height, width)
 
 
@@ -383,6 +391,7 @@ class WeatherEnvWithForecasts(WeatherEnvCachedMultiVarPPO):
             if forecast_full is None:
                 forecast_full = load_cached_prediction(name, time)
             lead0 = _forecast_lead0(forecast_full)
+            lead0 = np.nan_to_num(lead0, nan=0.0, posinf=0.0, neginf=0.0)
             forecasts_list.append(lead0)
         forecasts_list = _crop_to_min_hw(forecasts_list)
         return np.stack(forecasts_list, axis=0).astype(np.float32)  # (M, V, H, W)
@@ -405,6 +414,11 @@ class WeatherEnvWithForecasts(WeatherEnvCachedMultiVarPPO):
 
         forecasts = self._load_forecasts_for_time(time)
         weather_now, mses_map, forecasts = _crop_to_min_hw([weather_now, mses_map, forecasts])
+        weather_now = np.nan_to_num(weather_now, nan=0.0, posinf=0.0, neginf=0.0)
+        # MSE maps should be non-negative; cap extreme/invalid values.
+        mses_map = np.nan_to_num(mses_map, nan=0.0, posinf=1e6, neginf=0.0)
+        mses_map = np.clip(mses_map, 0.0, 1e6)
+        forecasts = np.nan_to_num(forecasts, nan=0.0, posinf=0.0, neginf=0.0)
 
         if self.prev_ensemble is not None:
             self.prev_ensemble = weather_now
@@ -729,6 +743,17 @@ class FrozenCriticPPOAgent:
     def _get_dist(self, concentration):
         conc_perm = concentration.permute(0, 1, 3, 4, 2)  # (B, V, H, W, M)
         flat_concentration = conc_perm.reshape(-1, NUM_BASE_MODELS)
+        if not torch.isfinite(flat_concentration).all():
+            finite = flat_concentration[torch.isfinite(flat_concentration)]
+            finite_min = float(finite.min().item()) if finite.numel() else float("nan")
+            finite_max = float(finite.max().item()) if finite.numel() else float("nan")
+            bad = (~torch.isfinite(flat_concentration)).sum().item()
+            _log(
+                f"[WARN] Non-finite Dirichlet concentration: bad={bad} "
+                f"finite_min={finite_min:.6g} finite_max={finite_max:.6g}"
+            )
+            flat_concentration = torch.nan_to_num(flat_concentration, nan=1e-3, posinf=1e3, neginf=1e-3)
+        flat_concentration = flat_concentration.clamp_min(1e-6)
         dist = Dirichlet(flat_concentration)
         return dist, conc_perm.shape
 
@@ -802,7 +827,9 @@ class FrozenCriticPPOAgent:
                 bsz, num_vars, height, width, _ = shape
                 log_probs = dist.log_prob(action_flat).view(bsz, num_vars, height, width).sum(dim=(1, 2, 3))
                 entropy = dist.entropy().view(bsz, num_vars, height, width).sum(dim=(1, 2, 3))
-                ratio = torch.exp(log_probs - old_log_probs[batch_idx])
+                # Avoid exp overflow: clamp log-ratio before exponentiation.
+                log_ratio = (log_probs - old_log_probs[batch_idx]).clamp(-20.0, 20.0)
+                ratio = torch.exp(log_ratio)
 
                 surr1 = ratio * advantages[batch_idx]
                 surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * advantages[batch_idx]
